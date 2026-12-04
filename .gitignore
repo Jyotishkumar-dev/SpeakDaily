@@ -35,3 +35,4 @@ build/
 coverage/
 .cache/
 tmp/
+.env
