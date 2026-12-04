@@ -260,12 +260,12 @@ function analyzeTranscript(transcript) {
   );
 
   // -----------------------------------------------------------------------
-  // 3. Pronunciation score — heuristic from text (limited)
+  // 3. Pronunciation score — deterministic articulation proxy
   // -----------------------------------------------------------------------
-  // Without audio we approximate: longer, more complex sentences suggest
-  // higher confidence, so we mirror fluency with a slight random offset.
+  const longWordsCount = words.filter((w) => w.replace(/[^a-zA-Z]/g, '').length >= 7).length;
+  const articulationBonus = Math.min(8, Math.round((longWordsCount / Math.max(1, wordCount)) * 40));
   const pronunciationScore = Math.min(
-    Math.max(fluencyScore + Math.floor(Math.random() * 11) - 5, 30),
+    Math.max(Math.round(grammarScore * 0.35 + fluencyScore * 0.6 + articulationBonus), 40),
     100
   );
 
@@ -450,4 +450,5 @@ router.get('/:sessionId', requireAuth, async (req, res) => {
   }
 });
 
+router.analyzeTranscript = analyzeTranscript;
 module.exports = router;

@@ -29,6 +29,7 @@ async function fetchSessions() {
     } catch (e) {
       console.warn('Guest history read error:', e);
     }
+    cachedSessions = [];
     return [];
   }
 
@@ -47,6 +48,7 @@ async function fetchSessions() {
       }));
       return cachedSessions;
     } catch (e) {
+      cachedSessions = [];
       return [];
     }
   }
@@ -89,6 +91,7 @@ async function fetchSessions() {
     return cachedSessions;
   } catch (err) {
     console.error('fetchSessions error:', err);
+    cachedSessions = [];
     return [];
   }
 }
@@ -138,12 +141,11 @@ function renderTrendChart(sessions) {
     return '';
   }
 
-  // Display up to 12 most recent sessions in chronological sequence (oldest to newest)
   const recent = [...sessions].reverse().slice(-12);
 
-  const barsHtml = recent.map((s, idx) => {
+  const barsHtml = recent.map((s) => {
     const feedback = Array.isArray(s.ai_feedback) ? s.ai_feedback[0] : s.ai_feedback;
-    const score = feedback?.overall_score || 50;
+    const score = typeof feedback?.overall_score === 'number' ? feedback.overall_score : 50;
     const barHeightPercent = Math.max(16, Math.min(100, score));
     const dateObj = new Date(s.created_at);
     const dateLabel = dateObj.toLocaleDateString('en-US', { month: 'numeric', day: 'numeric' });
@@ -199,7 +201,6 @@ function filterSessions(sessions, range, scoreTier, searchKeyword) {
   const now = new Date();
   let filtered = [...sessions];
 
-  // 1. Date Range Filter
   if (range === '7days') {
     const cutoff = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
     filtered = filtered.filter(s => new Date(s.created_at) >= cutoff);
@@ -208,7 +209,6 @@ function filterSessions(sessions, range, scoreTier, searchKeyword) {
     filtered = filtered.filter(s => new Date(s.created_at) >= cutoff);
   }
 
-  // 2. Score Tier Filter
   if (scoreTier === 'high') {
     filtered = filtered.filter(s => {
       const fb = Array.isArray(s.ai_feedback) ? s.ai_feedback[0] : s.ai_feedback;
@@ -227,7 +227,6 @@ function filterSessions(sessions, range, scoreTier, searchKeyword) {
     });
   }
 
-  // 3. Search Keyword Filter
   if (searchKeyword && searchKeyword.trim()) {
     const q = searchKeyword.toLowerCase().trim();
     filtered = filtered.filter(s => {
@@ -240,16 +239,27 @@ function filterSessions(sessions, range, scoreTier, searchKeyword) {
 
   return filtered;
 }
+window.filterSessions = filterSessions;
 
 // ─── Render Session Cards ───
 function renderSessionCards(sessions) {
   if (!sessions || sessions.length === 0) {
+    if (cachedSessions.length === 0) {
+      return `
+        <div class="empty-state glass-card" style="grid-column: 1 / -1;">
+          <span class="emoji">🎙️</span>
+          <h3>No practice sessions yet</h3>
+          <p>Complete your first 5-minute speaking challenge to unlock your progress chart and AI error log!</p>
+          <a href="#practice" class="btn btn-primary btn-sm">Start Speaking Now 🚀</a>
+        </div>
+      `;
+    }
     return `
       <div class="empty-state glass-card" style="grid-column: 1 / -1;">
         <span class="emoji">📭</span>
         <h3>No practice sessions match your filters</h3>
-        <p>Try clearing search keywords or selecting "All Time" to view your historical evaluations.</p>
-        <button class="btn btn-outline btn-sm" onclick="resetHistoryFilters()">Reset Filters</button>
+        <p>Try clearing search keywords or selecting "All Time" to view your recorded evaluations.</p>
+        <button type="button" class="btn btn-outline btn-sm" data-action="reset-filters">Reset Filters</button>
       </div>
     `;
   }
@@ -263,10 +273,11 @@ function renderSessionCards(sessions) {
     const topicTitle = session.topic_title || session.daily_topics?.title || 'Daily Practice Session';
     const category = session.topic_category || session.daily_topics?.category || 'General';
     const durationMin = Math.max(1, Math.round((session.duration_seconds || 45) / 60));
-    const cardId = `session-card-${session.id || index}`;
+    const cardId = `session-card-${index}`;
     const wordCount = (session.transcript || '').trim().split(/\s+/).filter(Boolean).length;
+    const safeSessionId = escapeHtml(String(session.id));
 
-    // Corrections preview
+    // Corrections preview with TTS button
     let correctionsSection = '';
     const corrections = feedback?.corrections;
     if (corrections && Array.isArray(corrections) && corrections.length > 0) {
@@ -276,16 +287,24 @@ function renderSessionCards(sessions) {
             🔍 Indianisms &amp; Grammar Corrections (${corrections.length}):
           </strong>
           <div class="corrections-list">
-            ${corrections.map(c => `
-              <div class="correction-item" style="padding:10px 14px; margin-bottom:6px;">
-                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-                  <span class="wrong">${escapeHtml(c.wrong || c.find)}</span>
-                  <span class="correction-arrow">➔</span>
-                  <span class="correct">${escapeHtml(c.correct || c.replace)}</span>
+            ${corrections.map(c => {
+              const wrongTxt = c.wrong || c.original || '';
+              const correctTxt = c.correct || c.corrected || '';
+              const expTxt = c.explanation || c.message || '';
+              return `
+                <div class="correction-item" style="padding:10px 14px; margin-bottom:6px;">
+                  <div class="correction-item-top">
+                    <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                      <span class="wrong">${escapeHtml(wrongTxt)}</span>
+                      <span class="correction-arrow">➔</span>
+                      <span class="correct">${escapeHtml(correctTxt)}</span>
+                    </div>
+                    ${correctTxt ? `<button type="button" class="btn-listen-phrase" data-action="speak-phrase" data-phrase="${escapeHtml(correctTxt.split('/')[0].trim())}" title="Hear natural pronunciation">🔊</button>` : ''}
+                  </div>
+                  ${expTxt ? `<div style="font-size:11px; color:var(--color-dark-light); margin-top:4px;">💡 ${escapeHtml(expTxt)}</div>` : ''}
                 </div>
-                ${c.explanation ? `<div style="font-size:11px; color:var(--color-dark-light); margin-top:4px;">💡 ${escapeHtml(c.explanation)}</div>` : ''}
-              </div>
-            `).join('')}
+              `;
+            }).join('')}
           </div>
         </div>
       `;
@@ -307,7 +326,7 @@ function renderSessionCards(sessions) {
     }
 
     return `
-      <div class="glass-card session-card" onclick="toggleSessionDetails('${cardId}')">
+      <div class="glass-card session-card" data-action="toggle-card" data-card-id="${cardId}">
         <div class="session-header">
           <h4>${escapeHtml(topicTitle)}</h4>
           <span class="session-date">${formatDate(session.created_at)}</span>
@@ -337,15 +356,15 @@ function renderSessionCards(sessions) {
         </div>
 
         <!-- Expandable Details -->
-        <div class="session-details" id="${cardId}" onclick="event.stopPropagation()">
+        <div class="session-details" id="${cardId}" data-stop-toggle="true">
           <div class="transcript-box">
             <div class="transcript-box-header">
               <strong style="font-size:12px; color:var(--color-dark);">🎙️ Speech Transcript (${wordCount} words):</strong>
-              <button class="transcript-copy-btn" onclick="copyTranscript('${cardId}')" title="Copy transcript to clipboard">
+              <button type="button" class="transcript-copy-btn" data-action="copy-transcript" data-session-id="${safeSessionId}" title="Copy transcript to clipboard">
                 📋 Copy
               </button>
             </div>
-            <p id="${cardId}-transcript-text" style="font-size:13px; color:var(--color-dark-light); font-style:italic; margin:0; line-height:1.5;">
+            <p style="font-size:13px; color:var(--color-dark-light); font-style:italic; margin:0; line-height:1.5;">
               "${escapeHtml(session.transcript || 'No transcript recorded')}"
             </p>
           </div>
@@ -362,16 +381,16 @@ function renderSessionCards(sessions) {
 
           <!-- Action Buttons Bar -->
           <div class="session-card-actions">
-            <button class="btn btn-primary btn-sm" onclick="practiceAgainWithTopic('${escapeHtml(topicTitle)}', '${escapeHtml(category)}')">
+            <button type="button" class="btn btn-primary btn-sm" data-action="practice-again" data-session-id="${safeSessionId}">
               🔄 Practice Again
             </button>
-            <button class="btn btn-ghost btn-sm" style="color:var(--color-danger);" onclick="deleteSessionRecord('${session.id}')">
+            <button type="button" class="btn btn-ghost btn-sm" style="color:var(--color-danger);" data-action="delete-session" data-session-id="${safeSessionId}">
               🗑️ Delete
             </button>
           </div>
         </div>
 
-        <div style="text-align:right; margin-top:12px; font-size:12px; color:var(--color-primary); font-weight:600;">
+        <div class="session-expand-hint">
           Tap to review full transcript &amp; corrections ↕️
         </div>
       </div>
@@ -379,8 +398,9 @@ function renderSessionCards(sessions) {
   }).join('');
 }
 
-// ─── Setup Event Listeners ───
+// ─── Setup Event Listeners & Delegation ───
 function setupHistoryListeners() {
+  const container = document.getElementById('historyContent');
   const rangeSelect = document.getElementById('historyRangeFilter');
   const scoreSelect = document.getElementById('historyScoreFilter');
   const searchInput = document.getElementById('historySearchInput');
@@ -399,6 +419,59 @@ function setupHistoryListeners() {
     currentSearchQuery = e.target.value;
     updateFilteredView();
   });
+
+  document.getElementById('exportHistoryBtn')?.addEventListener('click', exportHistoryData);
+
+  if (container && !container.dataset.delegated) {
+    container.dataset.delegated = 'true';
+    container.addEventListener('click', (e) => {
+      const actionEl = e.target.closest('[data-action]');
+      if (!actionEl) {
+        if (e.target.closest('[data-stop-toggle="true"]')) return;
+        return;
+      }
+
+      const action = actionEl.getAttribute('data-action');
+
+      if (action === 'reset-filters') {
+        e.stopPropagation();
+        resetHistoryFilters();
+      } else if (action === 'speak-phrase') {
+        e.stopPropagation();
+        const phrase = actionEl.getAttribute('data-phrase');
+        speakPhrase(phrase, actionEl);
+      } else if (action === 'copy-transcript') {
+        e.stopPropagation();
+        const sid = actionEl.getAttribute('data-session-id');
+        const sess = cachedSessions.find(s => String(s.id) === String(sid));
+        if (sess?.transcript) {
+          navigator.clipboard.writeText(sess.transcript).then(() => {
+            showToast('Transcript copied to clipboard! 📋', 'success', 2500);
+          }).catch(() => {
+            showToast('Failed to copy transcript', 'error');
+          });
+        }
+      } else if (action === 'practice-again') {
+        e.stopPropagation();
+        const sid = actionEl.getAttribute('data-session-id');
+        const sess = cachedSessions.find(s => String(s.id) === String(sid));
+        if (sess) {
+          const title = sess.topic_title || sess.daily_topics?.title || 'Daily Practice Session';
+          const category = sess.topic_category || sess.daily_topics?.category || 'Conversation';
+          practiceAgainWithTopic(title, category);
+        }
+      } else if (action === 'delete-session') {
+        e.stopPropagation();
+        const sid = actionEl.getAttribute('data-session-id');
+        deleteSessionRecord(sid);
+      } else if (action === 'toggle-card') {
+        if (e.target.closest('[data-stop-toggle="true"]')) return;
+        const cardId = actionEl.getAttribute('data-card-id');
+        const detailsEl = document.getElementById(cardId);
+        if (detailsEl) detailsEl.classList.toggle('expanded');
+      }
+    });
+  }
 }
 
 function updateFilteredView() {
@@ -416,7 +489,7 @@ function updateFilteredView() {
 }
 
 // ─── Reset Filters ───
-window.resetHistoryFilters = function () {
+function resetHistoryFilters() {
   currentFilterRange = 'all';
   currentScoreFilter = 'all';
   currentSearchQuery = '';
@@ -430,31 +503,19 @@ window.resetHistoryFilters = function () {
   if (searchInput) searchInput.value = '';
 
   updateFilteredView();
-};
-
-// ─── Copy Transcript Helper ───
-window.copyTranscript = function (cardId) {
-  const textEl = document.getElementById(`${cardId}-transcript-text`);
-  if (!textEl) return;
-
-  const rawText = textEl.innerText.replace(/^"|"$/g, '');
-  navigator.clipboard.writeText(rawText).then(() => {
-    showToast('Transcript copied to clipboard! 📋', 'success', 2500);
-  }).catch(() => {
-    showToast('Failed to copy transcript', 'error');
-  });
-};
+}
+window.resetHistoryFilters = resetHistoryFilters;
 
 // ─── Practice Again With This Topic ───
-window.practiceAgainWithTopic = function (title, category) {
+function practiceAgainWithTopic(title, category) {
   const customTopic = {
     id: 'topic-replay-' + Date.now(),
     title: title,
     category: category || 'Conversation',
     difficulty: 'intermediate',
-    description: `Repeat practice session on "${title}". Focus on pacing and avoiding previous grammar errors.`,
+    description: `Repeat practice session on "${title}". Focus on natural pacing and avoiding previous grammar errors.`,
     prompt_questions: [
-      'Speak about key points with clear pronunciation.',
+      'Speak about key points with clear articulation.',
       'Maintain continuous flow with natural breathing.'
     ]
   };
@@ -463,29 +524,54 @@ window.practiceAgainWithTopic = function (title, category) {
     window.setActivePracticeTopic(customTopic);
   }
   navigate('practice');
-};
+}
+window.practiceAgainWithTopic = practiceAgainWithTopic;
 
-// ─── Delete Practice Session ───
-window.deleteSessionRecord = async function (sessionId) {
-  if (!confirm('Are you sure you want to delete this practice session record?')) {
-    return;
-  }
+// ─── Delete Practice Session (Supports Guest, Local & Cloud Modes) ───
+async function deleteSessionRecord(sessionId) {
+  const confirmed = await showConfirmDialog({
+    title: 'Delete Practice Session',
+    message: 'Are you sure you want to permanently remove this practice recording and AI feedback?',
+    confirmText: 'Delete Session',
+    isDanger: true
+  });
+
+  if (!confirmed) return;
 
   if (!AppState.user) {
-    // Delete from localStorage guest sessions
     try {
       const raw = localStorage.getItem('speakdaily_guest_sessions');
       if (raw) {
-        let guestSessions = JSON.parse(raw);
-        guestSessions = guestSessions.filter(s => s.id !== sessionId);
-        localStorage.setItem('speakdaily_guest_sessions', JSON.stringify(guestSessions));
+        const updated = JSON.parse(raw).filter(s => String(s.id) !== String(sessionId));
+        localStorage.setItem('speakdaily_guest_sessions', JSON.stringify(updated));
       }
-      cachedSessions = cachedSessions.filter(s => s.id !== sessionId);
-      showToast('Practice session deleted from local device', 'info');
-      updateFilteredView();
-      renderHistory();
+      cachedSessions = cachedSessions.filter(s => String(s.id) !== String(sessionId));
+      showToast('Practice session deleted from this device', 'info');
+      refreshHistoryWidgets();
     } catch (e) {
       console.warn('Guest session deletion error:', e);
+    }
+    return;
+  }
+
+  if (AppState.isLocalMode || AppState.user.id.startsWith('local_')) {
+    try {
+      const key = 'speakdaily_user_sessions_' + AppState.user.id;
+      const existing = JSON.parse(localStorage.getItem(key) || '[]');
+      const updated = existing.filter(s => String(s.id) !== String(sessionId));
+      localStorage.setItem(key, JSON.stringify(updated));
+
+      const profKey = 'speakdaily_profile_' + AppState.user.id;
+      const prof = JSON.parse(localStorage.getItem(profKey) || '{}');
+      prof.total_sessions = updated.length;
+      prof.streak_count = computeStreakFromDates(updated.map(s => s.created_at));
+      localStorage.setItem(profKey, JSON.stringify(prof));
+
+      cachedSessions = cachedSessions.filter(s => String(s.id) !== String(sessionId));
+      showToast('Practice session deleted successfully 🗑️', 'success');
+      refreshHistoryWidgets();
+    } catch (e) {
+      console.warn('Local session delete error:', e);
     }
     return;
   }
@@ -499,18 +585,26 @@ window.deleteSessionRecord = async function (sessionId) {
 
     if (error) throw error;
 
-    cachedSessions = cachedSessions.filter(s => s.id !== sessionId);
+    cachedSessions = cachedSessions.filter(s => String(s.id) !== String(sessionId));
     showToast('Practice session deleted successfully 🗑️', 'success');
-    updateFilteredView();
-    renderHistory();
+    refreshHistoryWidgets();
   } catch (err) {
     console.error('Delete session error:', err);
     showToast('Failed to delete session: ' + (err.message || 'Error'), 'error');
   }
-};
+}
+window.deleteSessionRecord = deleteSessionRecord;
+
+function refreshHistoryWidgets() {
+  const analyticsWrap = document.getElementById('historyAnalyticsWrap');
+  const trendWrap = document.getElementById('trendSection');
+  if (analyticsWrap) analyticsWrap.innerHTML = renderAnalyticsSummary(cachedSessions);
+  if (trendWrap) trendWrap.innerHTML = renderTrendChart(cachedSessions);
+  updateFilteredView();
+}
 
 // ─── Export History to JSON ───
-window.exportHistoryData = function () {
+function exportHistoryData() {
   if (!cachedSessions || cachedSessions.length === 0) {
     showToast('No sessions available to export', 'warning');
     return;
@@ -538,27 +632,19 @@ window.exportHistoryData = function () {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `speakdaily-history-${new Date().toISOString().split('T')[0]}.json`;
+  a.download = `speakdaily-history-${getLocalDateKey()}.json`;
   a.click();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 
   showToast('Practice history exported to JSON! 📥', 'success');
-};
-
-// ─── Toggle Session Details Expand/Collapse ───
-window.toggleSessionDetails = function (cardId) {
-  const el = document.getElementById(cardId);
-  if (el) {
-    el.classList.toggle('expanded');
-  }
-};
+}
+window.exportHistoryData = exportHistoryData;
 
 // ─── Render Main History Page ───
 async function renderHistory() {
   const container = document.getElementById('historyContent');
   if (!container) return;
 
-  // Loading skeleton
   container.innerHTML = `
     <div class="greeting-section">
       <h2>📜 Practice History</h2>
@@ -578,7 +664,7 @@ async function renderHistory() {
     <div class="guest-sync-banner fade-in-up mb-3">
       <div class="banner-icon">📱</div>
       <div>
-        <strong>Guest Device History</strong>: Showing practice sessions recorded locally on this browser. To permanently sync your history to the cloud, <a href="#signup">create a free account</a>.
+        <strong>Guest Device History</strong>: Showing practice sessions recorded locally on this browser. To sync your history across devices, <a href="#signup">create a free account</a>.
       </div>
     </div>
   ` : '';
@@ -592,7 +678,7 @@ async function renderHistory() {
         <p class="text-muted">Track speaking consistency, examine detailed AI corrections, and measure fluency improvement.</p>
       </div>
       <div style="display:flex; gap:8px;">
-        <button class="btn btn-outline btn-sm" onclick="exportHistoryData()" title="Download JSON export of your sessions">
+        <button type="button" class="btn btn-outline btn-sm" id="exportHistoryBtn" title="Download JSON export of your sessions">
           📥 Export
         </button>
         <a href="#practice" class="btn btn-primary btn-sm">+ New Practice</a>
@@ -600,7 +686,9 @@ async function renderHistory() {
     </div>
 
     <!-- Analytics Summary 4-Cards Grid -->
-    ${renderAnalyticsSummary(sessions)}
+    <div id="historyAnalyticsWrap">
+      ${renderAnalyticsSummary(sessions)}
+    </div>
 
     <!-- Score Trend Chart Section -->
     <div class="trend-section fade-in-up" id="trendSection">
@@ -639,4 +727,5 @@ async function renderHistory() {
   `;
 
   setupHistoryListeners();
+  updateFilteredView();
 }

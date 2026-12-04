@@ -80,8 +80,9 @@ router.get('/', requireAuth, async (req, res) => {
 router.get('/:id', requireAuth, async (req, res) => {
   try {
     const { id } = req.params;
+    const client = getScopedClient(req);
 
-    const { data: session, error } = await supabase
+    const { data: session, error } = await client
       .from('practice_sessions')
       .select('*, daily_topics(title, category, difficulty), ai_feedback(*)')
       .eq('id', id)

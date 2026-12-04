@@ -20,16 +20,23 @@ const MOTIVATIONAL_QUOTES = [
 let currentTodayTopic = null;
 let topicCountdownInterval = null;
 
+window.cleanupDashboardTimers = function () {
+  if (topicCountdownInterval) {
+    clearInterval(topicCountdownInterval);
+    topicCountdownInterval = null;
+  }
+};
+
 // ─── Fetch Today's Topic ───
 async function fetchTodayTopic() {
   try {
-    const todayISO = new Date().toISOString().split('T')[0];
+    const todayLocal = getLocalDateKey();
 
     // 1. Attempt exact match on today's date in Supabase
     const { data, error } = await supabase
       .from('daily_topics')
       .select('*')
-      .eq('date', todayISO)
+      .eq('date', todayLocal)
       .eq('is_active', true)
       .maybeSingle();
 
@@ -57,7 +64,7 @@ async function fetchTodayTopic() {
     console.warn('Supabase topic fetch warning, falling back to curated pool:', err);
   }
 
-  // 3. Fallback from curated pool
+  // 3. Deterministic daily rotation from curated pool based on day of year
   const pool = window.PRACTICE_TOPIC_POOL || [
     {
       id: 'topic-intro',
@@ -73,14 +80,14 @@ async function fetchTodayTopic() {
     }
   ];
 
-  currentTodayTopic = pool[0];
+  const dayOfYear = Math.floor((Date.now() - new Date(new Date().getFullYear(), 0, 0)) / 86400000);
+  currentTodayTopic = pool[dayOfYear % pool.length];
   return currentTodayTopic;
 }
 
 // ─── Fetch User Stats ───
 async function fetchUserStats() {
   if (!AppState.user) {
-    // If guest mode, calculate from localStorage
     try {
       const raw = localStorage.getItem('speakdaily_guest_sessions');
       if (raw) {
@@ -88,9 +95,9 @@ async function fetchUserStats() {
         if (Array.isArray(guestSessions) && guestSessions.length > 0) {
           const scores = guestSessions.map(s => s.feedback?.overall_score).filter(Boolean);
           const avg = scores.length > 0 ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) : 0;
-          const mins = Math.round(guestSessions.reduce((acc, s) => acc + (s.duration_seconds || 45), 0) / 60);
+          const mins = Math.max(1, Math.round(guestSessions.reduce((acc, s) => acc + (s.duration_seconds || 45), 0) / 60));
           return {
-            streak_count: 1,
+            streak_count: computeStreakFromDates(guestSessions.map(s => s.created_at)),
             total_sessions: guestSessions.length,
             avg_score: avg,
             total_minutes: mins
@@ -112,11 +119,12 @@ async function fetchUserStats() {
         .filter(score => typeof score === 'number' && !isNaN(score));
       const avg = scores.length > 0 ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) : 0;
       const totalSecs = sessions.reduce((sum, s) => sum + (s.duration_seconds || 45), 0);
+      const trueStreak = computeStreakFromDates(sessions.map(s => s.created_at));
       return {
-        streak_count: prof.streak_count || (sessions.length > 0 ? 1 : 0),
-        total_sessions: Math.max(prof.total_sessions || 0, sessions.length),
+        streak_count: Math.max(prof.streak_count || 0, trueStreak),
+        total_sessions: sessions.length,
         avg_score: avg,
-        total_minutes: Math.max(1, Math.round(totalSecs / 60))
+        total_minutes: sessions.length > 0 ? Math.max(1, Math.round(totalSecs / 60)) : 0
       };
     } catch (e) {
       console.warn('Local stats read error:', e);
@@ -124,27 +132,26 @@ async function fetchUserStats() {
   }
 
   try {
-    // 1. Profile stats
     const { data: profile } = await supabase
       .from('profiles')
       .select('streak_count, total_sessions')
       .eq('id', AppState.user.id)
       .maybeSingle();
 
-    let streak = profile?.streak_count || 0;
-    let totalSessions = profile?.total_sessions || 0;
-
-    // 2. Compute avg score and duration from practice sessions
     const { data: sessions } = await supabase
       .from('practice_sessions')
-      .select('id, duration_seconds, ai_feedback(overall_score)')
+      .select('id, created_at, duration_seconds, ai_feedback(overall_score)')
       .eq('user_id', AppState.user.id);
 
+    let streak = profile?.streak_count || 0;
+    let totalSessions = profile?.total_sessions || 0;
     let avgScore = 0;
     let totalSeconds = 0;
 
     if (sessions && sessions.length > 0) {
       totalSessions = Math.max(totalSessions, sessions.length);
+      const trueStreak = computeStreakFromDates(sessions.map(s => s.created_at));
+      streak = Math.max(streak, trueStreak);
 
       const scores = sessions
         .map(s => (Array.isArray(s.ai_feedback) ? s.ai_feedback[0]?.overall_score : s.ai_feedback?.overall_score))
@@ -157,13 +164,13 @@ async function fetchUserStats() {
       totalSeconds = sessions.reduce((sum, s) => sum + (s.duration_seconds || 45), 0);
     }
 
-    const totalMinutes = Math.max(1, Math.round(totalSeconds / 60));
+    const totalMinutes = totalSessions > 0 ? Math.max(1, Math.round(totalSeconds / 60)) : 0;
 
     return {
       streak_count: streak,
       total_sessions: totalSessions,
       avg_score: avgScore,
-      total_minutes: totalSessions > 0 ? totalMinutes : 0
+      total_minutes: totalMinutes
     };
   } catch (err) {
     console.error('fetchUserStats error:', err);
@@ -171,36 +178,36 @@ async function fetchUserStats() {
   }
 }
 
-// ─── Fetch Weekly Activity (Last 7 Days) ───
+// ─── Fetch Weekly Activity (Last 7 Local Days) ───
 async function fetchWeeklyActivity() {
   const daysOfWeek = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
   const today = new Date();
-  const currentDayIndex = today.getDay();
+  today.setHours(0, 0, 0, 0);
 
-  // Build the 7 days ending today
   const weekDays = [];
   for (let i = 6; i >= 0; i--) {
     const d = new Date(today);
     d.setDate(today.getDate() - i);
-    const dateStr = d.toISOString().split('T')[0];
+    const dateKey = getLocalDateKey(d);
     weekDays.push({
-      dateStr: dateStr,
+      dateStr: dateKey,
       dayName: daysOfWeek[d.getDay()],
       isToday: i === 0,
       active: false
     });
   }
 
+  const markDays = (sessions) => {
+    const datesWithSessions = new Set(sessions.map(s => getLocalDateKey(s.created_at)));
+    weekDays.forEach(w => {
+      if (datesWithSessions.has(w.dateStr)) w.active = true;
+    });
+  };
+
   if (!AppState.user) {
     try {
-      const raw = localStorage.getItem('speakdaily_guest_sessions');
-      if (raw) {
-        const guestSessions = JSON.parse(raw);
-        const datesWithSessions = new Set(guestSessions.map(s => s.created_at?.split('T')[0]));
-        weekDays.forEach(w => {
-          if (datesWithSessions.has(w.dateStr)) w.active = true;
-        });
-      }
+      const guestSessions = JSON.parse(localStorage.getItem('speakdaily_guest_sessions') || '[]');
+      markDays(guestSessions);
     } catch (e) { }
     return weekDays;
   }
@@ -208,10 +215,7 @@ async function fetchWeeklyActivity() {
   if (AppState.isLocalMode || AppState.user.id.startsWith('local_')) {
     try {
       const sessions = JSON.parse(localStorage.getItem('speakdaily_user_sessions_' + AppState.user.id) || '[]');
-      const datesWithSessions = new Set(sessions.map(s => s.created_at?.split('T')[0]));
-      weekDays.forEach(w => {
-        if (datesWithSessions.has(w.dateStr)) w.active = true;
-      });
+      markDays(sessions);
     } catch (e) { }
     return weekDays;
   }
@@ -225,10 +229,7 @@ async function fetchWeeklyActivity() {
       .gte('created_at', sevenDaysAgo);
 
     if (sessions && sessions.length > 0) {
-      const datesWithSessions = new Set(sessions.map(s => s.created_at?.split('T')[0]));
-      weekDays.forEach(w => {
-        if (datesWithSessions.has(w.dateStr)) w.active = true;
-      });
+      markDays(sessions);
     }
   } catch (err) {
     console.warn('Weekly activity fetch warning:', err);
@@ -241,18 +242,15 @@ async function fetchWeeklyActivity() {
 async function fetchRecentSessions() {
   if (!AppState.user) {
     try {
-      const raw = localStorage.getItem('speakdaily_guest_sessions');
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        return parsed.slice(0, 5).map(g => ({
-          id: g.id,
-          duration_seconds: g.duration_seconds,
-          created_at: g.created_at,
-          topic_title: g.topic_title,
-          daily_topics: { title: g.topic_title, category: g.topic_category },
-          ai_feedback: g.feedback
-        }));
-      }
+      const parsed = JSON.parse(localStorage.getItem('speakdaily_guest_sessions') || '[]');
+      return parsed.slice(0, 5).map(g => ({
+        id: g.id,
+        duration_seconds: g.duration_seconds,
+        created_at: g.created_at,
+        topic_title: g.topic_title,
+        daily_topics: { title: g.topic_title, category: g.topic_category },
+        ai_feedback: g.feedback
+      }));
     } catch (e) { }
     return [];
   }
@@ -291,7 +289,6 @@ async function fetchRecentSessions() {
       .limit(5);
 
     if (error) {
-      // Fallback simple query
       const fallback = await supabase
         .from('practice_sessions')
         .select('*')
@@ -323,15 +320,15 @@ function getMidnightCountdown() {
 }
 
 function startTopicCountdown() {
-  if (topicCountdownInterval) {
-    clearInterval(topicCountdownInterval);
-  }
+  window.cleanupDashboardTimers();
 
   const updateCountdown = () => {
     const el = document.getElementById('topicCountdown');
-    if (el) {
-      el.textContent = `⏳ Resets in ${getMidnightCountdown()}`;
+    if (!el || AppState.currentPage !== 'dashboard') {
+      if (AppState.currentPage !== 'dashboard') window.cleanupDashboardTimers();
+      return;
     }
+    el.textContent = `⏳ Resets in ${getMidnightCountdown()}`;
   };
 
   updateCountdown();
@@ -339,7 +336,7 @@ function startTopicCountdown() {
 }
 
 // ─── Quote Rotation ───
-window.rotateQuote = function () {
+function rotateQuote() {
   const quoteEl = document.getElementById('dailyQuoteText');
   const authorEl = document.getElementById('dailyQuoteAuthor');
   if (!quoteEl || !authorEl) return;
@@ -355,10 +352,11 @@ window.rotateQuote = function () {
     quoteEl.style.opacity = '1';
     authorEl.style.opacity = '1';
   }, 200);
-};
+}
+window.rotateQuote = rotateQuote;
 
 // ─── Quick Modes Trigger ───
-window.startQuickMode = function (mode) {
+function startQuickMode(mode) {
   const pool = window.PRACTICE_TOPIC_POOL || [];
 
   if (mode === 'daily') {
@@ -386,10 +384,11 @@ window.startQuickMode = function (mode) {
   }
 
   navigate('practice');
-};
+}
+window.startQuickMode = startQuickMode;
 
 // ─── Shuffle Topic Right on Dashboard ───
-window.shuffleDashboardTopic = function () {
+function shuffleDashboardTopic() {
   const pool = window.PRACTICE_TOPIC_POOL || [];
   if (pool.length <= 1) return;
 
@@ -397,7 +396,6 @@ window.shuffleDashboardTopic = function () {
   const poolFiltered = pool.filter(t => t.id !== currentId);
   currentTodayTopic = poolFiltered[Math.floor(Math.random() * poolFiltered.length)];
 
-  // Update DOM elements smoothly
   const titleEl = document.getElementById('dashTopicTitle');
   const descEl = document.getElementById('dashTopicDesc');
   const catEl = document.getElementById('dashTopicCategory');
@@ -414,14 +412,23 @@ window.shuffleDashboardTopic = function () {
   }
 
   showToast(`Switched topic to "${currentTodayTopic.title}" 🎯`, 'info', 2500);
-};
+}
+window.shuffleDashboardTopic = shuffleDashboardTopic;
+
+// ─── Helper: Start Topic and Navigate ───
+function startPracticeTopic() {
+  if (window.setActivePracticeTopic && currentTodayTopic) {
+    window.setActivePracticeTopic(currentTodayTopic);
+  }
+  navigate('practice');
+}
+window.startPracticeTopic = startPracticeTopic;
 
 // ─── Render Dashboard Page ───
 async function renderDashboard() {
   const container = document.getElementById('dashboardContent');
   if (!container) return;
 
-  // Initial skeleton state
   container.innerHTML = `
     <div class="greeting-section">
       <div class="skeleton skeleton-text short" style="height:28px;"></div>
@@ -436,7 +443,6 @@ async function renderDashboard() {
     </div>
   `;
 
-  // Time-based greeting
   const hour = new Date().getHours();
   let timeGreeting = 'Good evening';
   let greetingEmoji = '🌙';
@@ -452,10 +458,9 @@ async function renderDashboard() {
     AppState.user?.email?.split('@')[0] ||
     'Speaker';
 
-  // Random quote
   const randomQuote = MOTIVATIONAL_QUOTES[Math.floor(Math.random() * MOTIVATIONAL_QUOTES.length)];
+  const targetMins = localStorage.getItem('speakdaily_goal_mins') || '5';
 
-  // Fetch data in parallel
   const [topic, stats, recentSessions, weeklyActivity] = await Promise.all([
     fetchTodayTopic(),
     fetchUserStats(),
@@ -463,7 +468,6 @@ async function renderDashboard() {
     fetchWeeklyActivity()
   ]);
 
-  // Streak badge & encouraging caption
   let streakSubtitle = 'Start your streak today!';
   if (stats.streak_count >= 7) {
     streakSubtitle = '🔥 Legendary Champion!';
@@ -473,7 +477,6 @@ async function renderDashboard() {
     streakSubtitle = '👍 Active Daily Streak';
   }
 
-  // Fluency Tier
   let scoreTierSubtitle = 'Complete sessions to score';
   if (stats.avg_score >= 80) {
     scoreTierSubtitle = '🌟 Fluent & Articulate';
@@ -483,15 +486,14 @@ async function renderDashboard() {
     scoreTierSubtitle = '🌱 Growing Rapidly';
   }
 
-  // Build Recent Sessions HTML
   let recentSessionsHtml = '';
   if (recentSessions.length === 0) {
     recentSessionsHtml = `
       <div class="empty-state glass-card">
         <span class="emoji">🎙️</span>
         <h3>No practice sessions yet</h3>
-        <p>Complete today's 5-minute speaking session to start building your fluency history and scores!</p>
-        <button class="btn btn-primary btn-sm" onclick="startPracticeTopic('${topic.id}')">
+        <p>Complete today's ${escapeHtml(targetMins)}-minute speaking session to start building your fluency history and scores!</p>
+        <button type="button" class="btn btn-primary btn-sm" id="dashEmptyStartBtn">
           Start Your First Session 🚀
         </button>
       </div>
@@ -526,15 +528,13 @@ async function renderDashboard() {
     `;
   }
 
-  // Build Weekly Activity Days HTML
   const weeklyDaysHtml = weeklyActivity.map(day => `
-    <div class="weekly-day-pill ${day.active ? 'active' : ''} ${day.isToday ? 'today' : ''}" title="${day.dateStr}">
+    <div class="weekly-day-pill ${day.active ? 'active' : ''} ${day.isToday ? 'today' : ''}" title="${escapeHtml(day.dateStr)}">
       <span class="day-icon">${day.active ? '✅' : (day.isToday ? '🎯' : '⚪')}</span>
-      <span>${day.dayName}</span>
+      <span>${escapeHtml(day.dayName)}</span>
     </div>
   `).join('');
 
-  // Prompt questions list HTML
   const promptsListHtml = topic.prompt_questions && topic.prompt_questions.length > 0
     ? topic.prompt_questions.map(q => `<li>${escapeHtml(q)}</li>`).join('')
     : '<li>Introduce your perspective and explain your reasoning clearly.</li><li>Share a specific real-world example.</li>';
@@ -543,7 +543,7 @@ async function renderDashboard() {
     <!-- Top Greeting -->
     <div class="greeting-section fade-in-up">
       <h1>${greetingEmoji} ${timeGreeting}, <span class="text-primary">${escapeHtml(userDisplayName)}</span></h1>
-      <p>Consistency is key to natural English fluency. Ready for today's 5-minute session?</p>
+      <p>Consistency is key to natural English fluency. Ready for today's ${escapeHtml(targetMins)}-minute session?</p>
     </div>
 
     <!-- Daily Topic Hero Card -->
@@ -579,10 +579,10 @@ async function renderDashboard() {
 
       <!-- Action Buttons Row -->
       <div class="hero-actions-row">
-        <button class="btn btn-hero-primary btn-lg" onclick="startPracticeTopic('${topic.id}')">
-          🎙️ Start Today's Challenge (5 Min)
+        <button type="button" class="btn btn-hero-primary btn-lg" id="dashStartChallengeBtn">
+          🎙️ Start Today's Challenge (${escapeHtml(targetMins)} Min)
         </button>
-        <button class="btn btn-hero-secondary" onclick="shuffleDashboardTopic()">
+        <button type="button" class="btn btn-hero-secondary" id="dashShuffleTopicBtn">
           🎲 Change Topic
         </button>
       </div>
@@ -600,7 +600,7 @@ async function renderDashboard() {
         <span class="stat-emoji">🎙️</span>
         <div class="stat-value">${stats.total_sessions}</div>
         <div class="stat-label">Sessions Done</div>
-        <div class="stat-sub">5 min each</div>
+        <div class="stat-sub">${escapeHtml(targetMins)} min target</div>
       </div>
       <div class="glass-card stat-card">
         <span class="stat-emoji">🎯</span>
@@ -634,7 +634,7 @@ async function renderDashboard() {
         <span class="text-muted" style="font-size:13px;">Pick a format that fits your mood</span>
       </div>
       <div class="quick-modes-grid">
-        <div class="glass-card quick-mode-card" onclick="startQuickMode('daily')">
+        <div class="glass-card quick-mode-card" role="button" tabindex="0" data-quick-mode="daily">
           <div>
             <div class="mode-icon">🌟</div>
             <h4>Today's Official Topic</h4>
@@ -643,7 +643,7 @@ async function renderDashboard() {
           <div class="mode-cta">Start Challenge ➔</div>
         </div>
 
-        <div class="glass-card quick-mode-card" onclick="startQuickMode('interview')">
+        <div class="glass-card quick-mode-card" role="button" tabindex="0" data-quick-mode="interview">
           <div>
             <div class="mode-icon">💼</div>
             <h4>Workplace &amp; Interview</h4>
@@ -652,7 +652,7 @@ async function renderDashboard() {
           <div class="mode-cta">Practice Workplace ➔</div>
         </div>
 
-        <div class="glass-card quick-mode-card" onclick="startQuickMode('impromptu')">
+        <div class="glass-card quick-mode-card" role="button" tabindex="0" data-quick-mode="impromptu">
           <div>
             <div class="mode-icon">🎲</div>
             <h4>Impromptu Rapid-Fire</h4>
@@ -670,7 +670,7 @@ async function renderDashboard() {
         <span id="dailyQuoteText" style="transition: opacity 0.2s ease;">"${escapeHtml(randomQuote.quote)}"</span>
         <div id="dailyQuoteAuthor" style="margin-top:6px; font-weight:600; color:var(--color-primary); transition: opacity 0.2s ease;">— ${escapeHtml(randomQuote.author)}</div>
       </blockquote>
-      <button class="quote-refresh-btn" onclick="rotateQuote()" title="Load another inspiring quote">
+      <button type="button" class="quote-refresh-btn" id="dashRotateQuoteBtn" title="Load another inspiring quote">
         🔄 New
       </button>
     </div>
@@ -685,27 +685,22 @@ async function renderDashboard() {
     </div>
   `;
 
-  // Start live countdown timer to midnight
+  // Wire dashboard events cleanly
+  document.getElementById('dashStartChallengeBtn')?.addEventListener('click', startPracticeTopic);
+  document.getElementById('dashEmptyStartBtn')?.addEventListener('click', startPracticeTopic);
+  document.getElementById('dashShuffleTopicBtn')?.addEventListener('click', shuffleDashboardTopic);
+  document.getElementById('dashRotateQuoteBtn')?.addEventListener('click', rotateQuote);
+
+  container.querySelectorAll('[data-quick-mode]').forEach(card => {
+    const mode = card.getAttribute('data-quick-mode');
+    card.addEventListener('click', () => startQuickMode(mode));
+    card.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        startQuickMode(mode);
+      }
+    });
+  });
+
   startTopicCountdown();
-}
-
-// ─── Helper: Start Topic and Navigate ───
-window.startPracticeTopic = function (topicId) {
-  if (window.setActivePracticeTopic && currentTodayTopic) {
-    window.setActivePracticeTopic(currentTodayTopic);
-  }
-  navigate('practice');
-};
-
-// ─── Simple HTML Escaper (Fallback) ───
-if (typeof escapeHtml === 'undefined') {
-  function escapeHtml(str) {
-    if (!str) return '';
-    return String(str)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#039;');
-  }
 }

@@ -6,6 +6,8 @@
 const EYE_ICON = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>`;
 const EYE_OFF_ICON = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path><line x1="1" y1="1" x2="23" y2="23"></line></svg>`;
 
+let isSyncingGuestSessions = false;
+
 // ─── Local Account Store Helpers ───
 function getLocalUsers() {
   try {
@@ -17,6 +19,103 @@ function getLocalUsers() {
 
 function saveLocalUsers(users) {
   localStorage.setItem('speakdaily_local_users', JSON.stringify(users));
+}
+
+function ensureDemoAccountSeeded() {
+  const demoId = 'local_demo_user';
+  const sessKey = 'speakdaily_user_sessions_' + demoId;
+  const profKey = 'speakdaily_profile_' + demoId;
+
+  if (!localStorage.getItem(sessKey)) {
+    const now = new Date();
+    const daysAgoIso = (days) => {
+      const d = new Date(now);
+      d.setDate(now.getDate() - days);
+      d.setHours(10, 30, 0, 0);
+      return d.toISOString();
+    };
+
+    const seedSessions = [
+      {
+        id: 'demo_sess_1',
+        user_id: demoId,
+        topic_title: 'How Artificial Intelligence is Changing Our Lives',
+        topic_category: 'Technology',
+        transcript: 'I use AI tools every day for learning English and summarizing articles. In my opinion, technology helps us work faster when we communicate clearly.',
+        duration_seconds: 95,
+        created_at: daysAgoIso(0),
+        ai_feedback: {
+          overall_score: 88,
+          grammar_score: 94,
+          fluency_score: 86,
+          pronunciation_score: 84,
+          word_count: 27,
+          wpm: 112,
+          filler_count: 0,
+          corrections: [],
+          suggestions: ['Great grammatical precision! Try adding real-world examples to reach 95%+.'],
+          encouraging_message: 'Outstanding performance! 🎉 Your ideas flowed naturally.'
+        }
+      },
+      {
+        id: 'demo_sess_2',
+        user_id: demoId,
+        topic_title: 'Handling a Challenging Situation at Work or School',
+        topic_category: 'Workplace',
+        transcript: 'Last week we had to discuss about a project deadline. We decided to prepone the review meeting so everyone could cope up with the tasks.',
+        duration_seconds: 120,
+        created_at: daysAgoIso(1),
+        ai_feedback: {
+          overall_score: 74,
+          grammar_score: 67,
+          fluency_score: 82,
+          pronunciation_score: 75,
+          word_count: 25,
+          wpm: 105,
+          filler_count: 0,
+          corrections: [
+            { wrong: 'discuss about', correct: 'discuss', explanation: '"Discuss" takes a direct object without "about".' },
+            { wrong: 'prepone', correct: 'reschedule earlier / move up', explanation: '"Prepone" is unique to Indian English. Prefer "move up" or "reschedule earlier".' },
+            { wrong: 'cope up with', correct: 'cope with', explanation: 'The standard English idiom is "cope with", not "cope up with".' }
+          ],
+          suggestions: ['Click the 🔊 Listen button on each highlighted correction and practice saying it out loud 3 times.'],
+          encouraging_message: 'Great work! 👍 Clear communication with just a few common Indianisms to polish.'
+        }
+      },
+      {
+        id: 'demo_sess_3',
+        user_id: demoId,
+        topic_title: 'Introduce Yourself & Your Aspirations',
+        topic_category: 'Conversation',
+        transcript: 'My name is Demo Speaker. I enjoy reading books and practicing English every morning for five minutes because consistency builds confidence.',
+        duration_seconds: 80,
+        created_at: daysAgoIso(2),
+        ai_feedback: {
+          overall_score: 84,
+          grammar_score: 92,
+          fluency_score: 82,
+          pronunciation_score: 79,
+          word_count: 21,
+          wpm: 108,
+          filler_count: 0,
+          corrections: [],
+          suggestions: ['Try expanding your answer to 40-50 words with personal examples.'],
+          encouraging_message: 'Great work! 👍 Keep practicing daily!'
+        }
+      }
+    ];
+
+    localStorage.setItem(sessKey, JSON.stringify(seedSessions));
+    localStorage.setItem(profKey, JSON.stringify({
+      id: demoId,
+      full_name: 'Demo Speaker',
+      username: 'demo_speaker',
+      streak_count: 3,
+      total_sessions: seedSessions.length,
+      created_at: daysAgoIso(10),
+      updated_at: now.toISOString()
+    }));
+  }
 }
 
 // ─── Sign Up with Resilient Fallback ───
@@ -41,43 +140,42 @@ async function signUp(email, password, fullName) {
     supabaseError = err;
   }
 
-  // If Supabase returned a normal validation error (e.g. password too short), rethrow
   const errMsg = (supabaseError?.message || String(supabaseError)).toLowerCase();
-  const isNetworkIssue = errMsg.includes('fetch') || errMsg.includes('network') || errMsg.includes('could not connect') || errMsg.includes('failed to fetch');
+  const isNetworkIssue = errMsg.includes('fetch') || errMsg.includes('network') || errMsg.includes('could not connect');
 
   if (supabaseError && !isNetworkIssue && !errMsg.includes('database error')) {
     throw supabaseError;
   }
 
   // Automatic Local Fallback Mode
-  console.info('Supabase cloud service unreachable. Creating local profile...');
   const users = getLocalUsers();
   const normalizedEmail = email.toLowerCase().trim();
 
-  if (users.some(u => u.email.toLowerCase() === normalizedEmail)) {
+  if (users.some(u => u.email.toLowerCase() === normalizedEmail) || normalizedEmail === 'demo@speakdaily.com') {
     throw new Error('An account with this email already exists. Try signing in instead!');
   }
 
   const newUserId = 'local_' + Date.now();
+  const nowIso = new Date().toISOString();
   const newUser = {
     id: newUserId,
     email: email.trim(),
     password: password,
     full_name: fullName,
-    created_at: new Date().toISOString()
+    created_at: nowIso
   };
 
   users.push(newUser);
   saveLocalUsers(users);
 
-  // Initialize local profile
   const localProfile = {
     id: newUserId,
     full_name: fullName,
     username: email.split('@')[0],
-    streak_count: 1,
+    streak_count: 0,
     total_sessions: 0,
-    created_at: newUser.created_at
+    created_at: nowIso,
+    updated_at: nowIso
   };
   localStorage.setItem('speakdaily_profile_' + newUserId, JSON.stringify(localProfile));
 
@@ -86,7 +184,7 @@ async function signUp(email, password, fullName) {
     user: {
       id: newUserId,
       email: email.trim(),
-      created_at: newUser.created_at,
+      created_at: nowIso,
       user_metadata: { full_name: fullName }
     }
   };
@@ -101,7 +199,23 @@ async function signUp(email, password, fullName) {
 async function signIn(email, password) {
   const normalizedEmail = email.toLowerCase().trim();
 
-  // Try Supabase first
+  // Handle built-in Demo account immediately
+  if (normalizedEmail === 'demo@speakdaily.com' && (password === 'SpeakDaily123!' || password === 'demo123')) {
+    ensureDemoAccountSeeded();
+    const prof = JSON.parse(localStorage.getItem('speakdaily_profile_local_demo_user') || '{}');
+    const demoUser = {
+      id: 'local_demo_user',
+      email: 'demo@speakdaily.com',
+      created_at: prof.created_at || new Date().toISOString(),
+      user_metadata: { full_name: prof.full_name || 'Demo Speaker' }
+    };
+    const demoSession = { access_token: 'local_demo_token', user: demoUser };
+    localStorage.setItem('speakdaily_local_session', JSON.stringify(demoSession));
+    AppState.isLocalMode = true;
+    return { user: demoUser, session: demoSession, isLocal: true };
+  }
+
+  // Try Cloud Supabase first
   try {
     const { data, error } = await supabase.auth.signInWithPassword({
       email,
@@ -115,20 +229,21 @@ async function signIn(email, password) {
     }
 
     const errMsg = (error?.message || '').toLowerCase();
-    const isNetworkIssue = errMsg.includes('fetch') || errMsg.includes('network') || errMsg.includes('failed to fetch');
+    const isNetworkIssue = errMsg.includes('fetch') || errMsg.includes('network') || errMsg.includes('could not connect');
 
     if (!isNetworkIssue) {
-      // Normal auth failure (wrong password, etc.) - check local fallback before failing
+      // Check local accounts before failing
       const users = getLocalUsers();
       const localMatch = users.find(u => u.email.toLowerCase() === normalizedEmail && u.password === password);
       if (localMatch) {
+        const prof = JSON.parse(localStorage.getItem('speakdaily_profile_' + localMatch.id) || '{}');
         const sessionObj = {
           access_token: 'local_token_' + Date.now(),
           user: {
             id: localMatch.id,
             email: localMatch.email,
             created_at: localMatch.created_at,
-            user_metadata: { full_name: localMatch.full_name }
+            user_metadata: { full_name: prof.full_name || localMatch.full_name }
           }
         };
         localStorage.setItem('speakdaily_local_session', JSON.stringify(sessionObj));
@@ -139,40 +254,25 @@ async function signIn(email, password) {
     }
   } catch (err) {
     const msg = (err.message || String(err)).toLowerCase();
-    const isNetworkIssue = msg.includes('fetch') || msg.includes('network') || msg.includes('failed to fetch');
+    const isNetworkIssue = msg.includes('fetch') || msg.includes('network') || msg.includes('could not connect');
     if (!isNetworkIssue) throw err;
   }
 
-  // Local fallback sign in
-  console.info('Supabase cloud service unreachable. Checking local accounts...');
+  // Local fallback sign in when offline/cloud unreachable
   const users = getLocalUsers();
-
-  // Check demo user
-  if (normalizedEmail === 'demo@speakdaily.com' && (password === 'SpeakDaily123!' || password === 'demo123')) {
-    const demoUser = {
-      id: 'local_demo_user',
-      email: 'demo@speakdaily.com',
-      created_at: new Date().toISOString(),
-      user_metadata: { full_name: 'Demo Speaker' }
-    };
-    const demoSession = { access_token: 'local_demo_token', user: demoUser };
-    localStorage.setItem('speakdaily_local_session', JSON.stringify(demoSession));
-    AppState.isLocalMode = true;
-    return { user: demoUser, session: demoSession, isLocal: true };
-  }
-
   const foundUser = users.find(u => u.email.toLowerCase() === normalizedEmail);
   if (!foundUser || foundUser.password !== password) {
     throw new Error('Incorrect email or password. Please verify and try again.');
   }
 
+  const prof = JSON.parse(localStorage.getItem('speakdaily_profile_' + foundUser.id) || '{}');
   const sessionObj = {
     access_token: 'local_token_' + Date.now(),
     user: {
       id: foundUser.id,
       email: foundUser.email,
       created_at: foundUser.created_at,
-      user_metadata: { full_name: foundUser.full_name }
+      user_metadata: { full_name: prof.full_name || foundUser.full_name }
     }
   };
 
@@ -225,16 +325,13 @@ function evaluatePasswordStrength(password) {
   if (!password || password.length === 0) return { score: 0, label: '', colorClass: '' };
   if (password.length < 6) return { score: 1, label: 'Too short', colorClass: 'weak' };
 
-  let score = 1;
   const hasMixed = /[a-z]/.test(password) && /[A-Z]/.test(password);
   const hasNumbers = /\d/.test(password);
   const hasSpecial = /[^a-zA-Z0-9]/.test(password);
 
   if (password.length >= 8 && (hasMixed || (hasNumbers && hasSpecial))) {
-    score = 3;
     return { score: 3, label: 'Strong', colorClass: 'strong' };
   } else if (password.length >= 6 && (hasNumbers || hasMixed)) {
-    score = 2;
     return { score: 2, label: 'Good', colorClass: 'medium' };
   }
 
@@ -273,7 +370,7 @@ function getGuestSessionsCount() {
 
 // ─── Guest Sessions to Account Migration ───
 async function syncGuestSessions(user) {
-  if (!user || !user.id) return 0;
+  if (!user || !user.id || isSyncingGuestSessions) return 0;
 
   let guestSessions = [];
   try {
@@ -287,38 +384,40 @@ async function syncGuestSessions(user) {
     return 0;
   }
 
-  console.log(`Syncing ${guestSessions.length} guest session(s) into user account...`);
+  isSyncingGuestSessions = true;
 
-  // If local user mode, sync to local user sessions
-  if (AppState.isLocalMode || user.id.startsWith('local_')) {
-    const existing = JSON.parse(localStorage.getItem('speakdaily_user_sessions_' + user.id) || '[]');
-    guestSessions.forEach(g => {
-      existing.unshift({
-        id: 'sess_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6),
-        user_id: user.id,
-        topic_title: g.topic_title || 'Guest Practice Session',
-        topic_category: g.topic_category || 'General',
-        transcript: g.transcript,
-        duration_seconds: g.duration_seconds || 45,
-        created_at: g.created_at || new Date().toISOString(),
-        ai_feedback: g.feedback
-      });
-    });
-    localStorage.setItem('speakdaily_user_sessions_' + user.id, JSON.stringify(existing.slice(0, 50)));
-
-    const prof = JSON.parse(localStorage.getItem('speakdaily_profile_' + user.id) || '{}');
-    prof.total_sessions = (prof.total_sessions || 0) + guestSessions.length;
-    prof.streak_count = Math.max(1, (prof.streak_count || 0) + 1);
-    localStorage.setItem('speakdaily_profile_' + user.id, JSON.stringify(prof));
-
-    localStorage.removeItem('speakdaily_guest_sessions');
-    showToast(`🎉 Migrated ${guestSessions.length} guest session${guestSessions.length > 1 ? 's' : ''} to your account!`, 'success', 5000);
-    showConfetti();
-    return guestSessions.length;
-  }
-
-  // Cloud Supabase Migration
   try {
+    if (AppState.isLocalMode || user.id.startsWith('local_')) {
+      const existing = JSON.parse(localStorage.getItem('speakdaily_user_sessions_' + user.id) || '[]');
+      guestSessions.forEach(g => {
+        existing.unshift({
+          id: 'sess_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6),
+          user_id: user.id,
+          topic_title: g.topic_title || 'Guest Practice Session',
+          topic_category: g.topic_category || 'General',
+          transcript: g.transcript,
+          duration_seconds: g.duration_seconds || 45,
+          created_at: g.created_at || new Date().toISOString(),
+          ai_feedback: g.feedback
+        });
+      });
+      localStorage.setItem('speakdaily_user_sessions_' + user.id, JSON.stringify(existing.slice(0, 50)));
+
+      const prof = JSON.parse(localStorage.getItem('speakdaily_profile_' + user.id) || '{}');
+      prof.total_sessions = existing.length;
+      prof.streak_count = typeof computeStreakFromDates === 'function'
+        ? Math.max(1, computeStreakFromDates(existing.map(s => s.created_at)))
+        : 1;
+      prof.updated_at = new Date().toISOString();
+      localStorage.setItem('speakdaily_profile_' + user.id, JSON.stringify(prof));
+
+      localStorage.removeItem('speakdaily_guest_sessions');
+      showToast(`🎉 Migrated ${guestSessions.length} guest session${guestSessions.length > 1 ? 's' : ''} to your account!`, 'success', 5000);
+      showConfetti();
+      return guestSessions.length;
+    }
+
+    // Cloud Supabase Migration
     const fullName = user.user_metadata?.full_name || user.email?.split('@')[0] || 'User';
     await supabase.from('profiles').upsert({
       id: user.id,
@@ -386,6 +485,8 @@ async function syncGuestSessions(user) {
   } catch (syncErr) {
     console.warn('Sync guest sessions caught error:', syncErr);
     return 0;
+  } finally {
+    isSyncingGuestSessions = false;
   }
 }
 window.syncGuestSessions = syncGuestSessions;
@@ -420,7 +521,7 @@ function renderLoginPage() {
     <div class="guest-sync-banner">
       <div class="banner-icon">💡</div>
       <div>
-        <strong>${guestCount} guest practice session${guestCount > 1 ? 's' : ''}</strong> saved on this device. Sign in to permanently save your progress!
+        <strong>${guestCount} guest practice session${guestCount > 1 ? 's' : ''}</strong> saved on this device. Sign in to save them into your account!
       </div>
     </div>
   ` : '';
@@ -436,7 +537,7 @@ function renderLoginPage() {
 
     <div class="cloud-status-banner">
       <span class="status-dot"></span>
-      <span><strong>Smart Resilient Auth</strong>: Seamlessly signs into your cloud or local account without downtime.</span>
+      <span><strong>Dual-Mode Auth</strong>: Works seamlessly with cloud sync or offline local mode.</span>
     </div>
 
     <div style="text-align: center;">
@@ -464,7 +565,7 @@ function renderLoginPage() {
       </div>
 
       <div class="auth-sublink-row">
-        <a href="javascript:void(0)" class="auth-sublink" id="forgotPasswordLink">Forgot password?</a>
+        <button type="button" class="auth-sublink" id="forgotPasswordLink">Forgot password?</button>
       </div>
 
       <button type="submit" class="btn btn-primary btn-block btn-lg" id="loginSubmitBtn">
@@ -479,19 +580,15 @@ function renderLoginPage() {
 
   attachPasswordToggles(card);
 
-  // Demo auto-fill button
   const demoBtn = document.getElementById('demoFillBtn');
   demoBtn?.addEventListener('click', () => {
     document.getElementById('loginEmail').value = 'demo@speakdaily.com';
     document.getElementById('loginPassword').value = 'SpeakDaily123!';
-    showToast('Demo credentials filled! Click "Sign In 🚀"', 'info', 3000);
+    showToast('Demo credentials filled! Click "Sign In 🚀"', 'info', 2500);
   });
 
-  const forgotLink = document.getElementById('forgotPasswordLink');
-  forgotLink?.addEventListener('click', renderForgotPasswordPage);
-
-  const form = document.getElementById('loginForm');
-  form.addEventListener('submit', handleLogin);
+  document.getElementById('forgotPasswordLink')?.addEventListener('click', renderForgotPasswordPage);
+  document.getElementById('loginForm')?.addEventListener('submit', handleLogin);
 }
 
 // ─── Handle Login ───
@@ -530,7 +627,6 @@ async function handleLogin(e) {
     const name = data.user?.user_metadata?.full_name || data.user?.email?.split('@')[0] || 'Speaker';
     showToast(`Welcome back, ${name}! 🎉`, 'success');
 
-    // Sync any guest sessions
     await syncGuestSessions(data.user);
 
     updateNav();
@@ -570,7 +666,7 @@ function renderSignupPage() {
 
     <div class="cloud-status-banner">
       <span class="status-dot"></span>
-      <span><strong>Instant Account Creation</strong>: Ready to practice immediately with cloud and local sync.</span>
+      <span><strong>Instant Account Creation</strong>: Ready to practice immediately with cloud &amp; local persistence.</span>
     </div>
 
     <form id="signupForm" novalidate>
@@ -653,11 +749,10 @@ function renderSignupPage() {
     if (evalResult.score >= 3) b3.classList.add(evalResult.colorClass);
 
     strLabel.textContent = evalResult.label;
-    strLabel.style.color = evalResult.score === 3 ? '#00B894' : (evalResult.score === 2 ? '#FDCB6E' : '#e17055');
+    strLabel.style.color = evalResult.score === 3 ? '#00B894' : (evalResult.score === 2 ? '#e67e22' : '#e17055');
   });
 
-  const form = document.getElementById('signupForm');
-  form.addEventListener('submit', handleSignup);
+  document.getElementById('signupForm')?.addEventListener('submit', handleSignup);
 }
 
 // ─── Handle Signup ───
@@ -711,7 +806,6 @@ async function handleSignup(e) {
       return;
     }
 
-    // If confirmation is required in cloud mode
     const card = document.getElementById('signupCard');
     card.innerHTML = `
       <div class="auth-header">
@@ -765,7 +859,7 @@ function renderForgotPasswordPage() {
     </form>
 
     <div class="auth-footer">
-      Remember your password? <a href="javascript:void(0)" id="backToSignInLink">Back to Sign In</a>
+      Remember your password? <button type="button" class="auth-sublink" id="backToSignInLink">Back to Sign In</button>
     </div>
   `;
 
@@ -791,7 +885,9 @@ function renderForgotPasswordPage() {
       const { error } = await supabase.auth.resetPasswordForEmail(email.value.trim(), {
         redirectTo: window.location.origin + '/#profile'
       });
-      if (error && !error.message.includes('fetch')) throw error;
+      if (error && !error.message.toLowerCase().includes('fetch') && !error.message.toLowerCase().includes('connect')) {
+        throw error;
+      }
 
       card.innerHTML = `
         <div class="auth-header">
@@ -804,7 +900,7 @@ function renderForgotPasswordPage() {
         </button>
       `;
       document.getElementById('returnToLoginBtn')?.addEventListener('click', renderLoginPage);
-      showToast('Reset link sent! Please check your email 📧', 'success');
+      showToast('Reset request processed! 📧', 'success');
     } catch (err) {
       showToast(formatAuthError(err), 'error');
       btn.classList.remove('loading');
