@@ -36,3 +36,4 @@ coverage/
 .cache/
 tmp/
 .env
+backend/.env
