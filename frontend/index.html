@@ -47,14 +47,26 @@
         <a href="#signup" class="btn btn-primary btn-sm">Get Started</a>
       </div>
 
-      <button class="nav-mobile-toggle" id="mobileToggle" aria-label="Toggle menu">
+      <button class="nav-mobile-toggle" id="mobileToggle" aria-label="Toggle navigation menu" aria-expanded="false" aria-controls="navLinks">
         <span></span><span></span><span></span>
       </button>
     </div>
   </nav>
 
   <!-- ========== Toast Container ========== -->
-  <div class="toast-container" id="toastContainer"></div>
+  <div class="toast-container" id="toastContainer" role="status" aria-live="polite"></div>
+
+  <!-- ========== Custom Confirm Modal ========== -->
+  <div class="modal-backdrop hidden" id="confirmModalBackdrop" role="dialog" aria-modal="true" aria-labelledby="confirmModalTitle">
+    <div class="glass-card-static modal-card scale-in">
+      <h3 id="confirmModalTitle">Confirm Action</h3>
+      <p id="confirmModalMessage" class="text-muted"></p>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost btn-sm" id="confirmModalCancelBtn">Cancel</button>
+        <button type="button" class="btn btn-primary btn-sm" id="confirmModalOkBtn">Confirm</button>
+      </div>
+    </div>
+  </div>
 
   <!-- ========== Main Content ========== -->
   <main id="appMain">
@@ -141,9 +153,8 @@
   <footer class="app-footer" id="appFooter">
     <p>Designed &amp; Developed by <span class="footer-brand">Jyotish Verma</span> ❤️</p>
     <div class="footer-links">
-      <a href="https://github.com/Jyotishkumar-dev" target="_blank" rel="noopener">GitHub</a>
-      <a href="www.linkedin.com/in/jyotish-kr-verma-0601bb387" target="_blank" rel="noopener">LinkedIn</a>
-
+      <a href="https://github.com/Jyotishkumar-dev" target="_blank" rel="noopener noreferrer">GitHub</a>
+      <a href="https://www.linkedin.com/in/jyotish-kr-verma-0601bb387" target="_blank" rel="noopener noreferrer">LinkedIn</a>
     </div>
   </footer>
 

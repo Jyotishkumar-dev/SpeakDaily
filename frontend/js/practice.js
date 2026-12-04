@@ -93,6 +93,27 @@ const PRACTICE_TOPIC_POOL = [
 ];
 window.PRACTICE_TOPIC_POOL = PRACTICE_TOPIC_POOL;
 
+function getMaxRecordingSeconds() {
+  const mins = parseInt(localStorage.getItem('speakdaily_goal_mins') || '5', 10);
+  if ([5, 10, 15].includes(mins)) return mins * 60;
+  return 300;
+}
+
+function formatDurationMMSS(totalSec) {
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function revokeActiveAudioUrl() {
+  if (audioUrl) {
+    try {
+      URL.revokeObjectURL(audioUrl);
+    } catch (e) { }
+    audioUrl = null;
+  }
+}
+
 window.shufflePracticeTopic = function () {
   const currentId = activeTopic?.id;
   const alternatives = PRACTICE_TOPIC_POOL.filter(t => t.id !== currentId);
@@ -102,9 +123,15 @@ window.shufflePracticeTopic = function () {
   showToast(`Switched topic to "${activeTopic.title}" 🎯`, 'info');
 };
 
-// Expose setter for other modules (e.g., dashboard)
+// Expose setter for other modules (e.g., dashboard & history)
 window.setActivePracticeTopic = function (topic) {
   activeTopic = topic;
+};
+
+// Cleanup when navigating away from practice page
+window.cleanupPracticeSession = function () {
+  stopRecording();
+  revokeActiveAudioUrl();
 };
 
 // ─── Render Practice Page ───
@@ -112,7 +139,6 @@ async function renderPractice() {
   const container = document.getElementById('practiceContent');
   if (!container) return;
 
-  // If no topic selected, fetch today's topic
   if (!activeTopic) {
     container.innerHTML = `
       <div class="glass-card text-center" style="padding: 40px;">
@@ -132,13 +158,16 @@ async function renderPractice() {
       <div class="guest-banner-icon">🚀</div>
       <div class="guest-banner-content">
         <strong>Instant Guest Practice Mode</strong>
-        <span>You are practicing live with zero setup! Speak and get immediate AI corrections. To save your daily streaks and record history, <a href="#signup">create a free account</a>.</span>
+        <span>You are practicing live with zero setup! Speak and get immediate AI corrections. To save your daily streaks and record history across devices, <a href="#signup">create a free account</a>.</span>
       </div>
     </div>
   ` : '';
 
   const categoryName = activeTopic.category || 'General';
   const difficultyName = activeTopic.difficulty || 'All Levels';
+  const maxSeconds = getMaxRecordingSeconds();
+  const maxMins = Math.floor(maxSeconds / 60);
+  const selectedLang = localStorage.getItem('speakdaily_speech_lang') || 'en-IN';
 
   container.innerHTML = `
     ${guestBannerHtml}
@@ -150,7 +179,7 @@ async function renderPractice() {
           <span class="topic-badge">🏷️ ${escapeHtml(categoryName)}</span>
           <span class="topic-badge" style="background:rgba(255,101,132,0.12); color:var(--color-secondary);">🎯 ${escapeHtml(difficultyName)}</span>
         </div>
-        <button class="topic-shuffle-btn" onclick="shufflePracticeTopic()">
+        <button type="button" class="topic-shuffle-btn" id="practiceShuffleBtn">
           <span>🎲</span> Change Topic
         </button>
       </div>
@@ -166,25 +195,35 @@ async function renderPractice() {
 
     <!-- Hero Recording Box -->
     <div class="glass-card record-area fade-in-up" id="recordSection">
-      <!-- Live Microphone Status Pill -->
-      <div class="mic-status-pill" id="micStatusPill">
-        <span class="mic-dot"></span>
-        <span id="micPillText">Microphone Ready • Tap to Speak</span>
+      <div class="record-controls-topbar">
+        <div class="mic-status-pill" id="micStatusPill">
+          <span class="mic-dot"></span>
+          <span id="micPillText">Microphone Ready • Tap to Speak</span>
+        </div>
+
+        <label class="speech-lang-picker" title="Speech recognition & pronunciation accent">
+          <span>🌐</span>
+          <select id="speechLangSelect" aria-label="Speech recognition language">
+            <option value="en-IN" ${selectedLang === 'en-IN' ? 'selected' : ''}>English (India)</option>
+            <option value="en-US" ${selectedLang === 'en-US' ? 'selected' : ''}>English (US)</option>
+            <option value="en-GB" ${selectedLang === 'en-GB' ? 'selected' : ''}>English (UK)</option>
+          </select>
+        </label>
       </div>
 
-      <button class="record-btn" id="recordToggleBtn" aria-label="Toggle voice recording">
+      <button type="button" class="record-btn" id="recordToggleBtn" aria-label="Toggle voice recording">
         <span id="recordIcon">🎙️</span>
       </button>
 
-      <!-- 5-Minute Countdown Timer & Progress Bar -->
+      <!-- Countdown Timer & Progress Bar -->
       <div class="record-timer" id="recordTimerDisplay">00:00</div>
-      
+
       <div class="timer-progress-wrap">
         <div class="timer-progress-bar" id="timerProgressBar"></div>
       </div>
       <div class="timer-meta-info">
-        <span id="timerMinMax">00:00 / 05:00</span>
-        <span id="timerRemaining">5m 00s remaining</span>
+        <span id="timerMinMax">00:00 / ${formatDurationMMSS(maxSeconds)}</span>
+        <span id="timerRemaining">${maxMins}m 00s remaining</span>
       </div>
 
       <div class="record-btn-label" id="recordStatusLabel">Tap the microphone to begin speaking</div>
@@ -193,9 +232,25 @@ async function renderPractice() {
       <div class="waveform-container" id="waveformContainer">
         <canvas id="waveformCanvas" class="waveform-canvas" width="400" height="64"></canvas>
       </div>
+
+      <!-- Live Recognized Captions Preview (shown while speaking) -->
+      <div class="live-caption-box hidden" id="liveCaptionBox">
+        <span class="live-caption-tag">LIVE TRANSCRIPT</span>
+        <p id="liveCaptionText">Listening for your voice...</p>
+      </div>
+
+      <!-- Type or Test Sample Fallback Actions -->
+      <div class="practice-quick-links">
+        <button type="button" class="btn btn-ghost btn-sm" id="openTypeModeBtn">
+          ✍️ Type or Paste Speech Instead
+        </button>
+        <button type="button" class="btn btn-ghost btn-sm" id="loadSampleSpeechBtn">
+          ⚡ Try Sample Speech
+        </button>
+      </div>
     </div>
 
-    <!-- Post Recording / Review Box (hidden until recorded) -->
+    <!-- Post Recording / Review Box (hidden until recorded or manual mode opened) -->
     <div class="glass-card post-record-section hidden fade-in-up" id="reviewSection">
       <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:14px; flex-wrap:wrap; gap:8px;">
         <h3 style="margin:0;">🎧 Listen &amp; Review Your Speech</h3>
@@ -204,25 +259,25 @@ async function renderPractice() {
         </a>
       </div>
 
-      <audio id="audioPlayback" class="audio-playback" controls></audio>
+      <audio id="audioPlayback" class="audio-playback hidden" controls></audio>
 
       <div class="transcript-area">
         <label for="transcriptInput">
-          📝 Speech Transcript <span class="text-muted" style="font-weight: normal; font-size:12px;">(Recognized automatically or type what you said)</span>
+          📝 Speech Transcript <span class="text-muted" style="font-weight: normal; font-size:12px;">(Recognized automatically or edit what you said)</span>
         </label>
         <textarea id="transcriptInput" placeholder="Your speech transcript will appear here as you speak, or you can type or polish what you said..."></textarea>
-        
+
         <div class="transcript-footer">
           <span id="transcriptWordCount">0 words</span>
-          <span>Tip: Aim for at least 30-50 words for in-depth AI accuracy</span>
+          <span>Tip: Aim for at least 30-50 words for detailed AI feedback</span>
         </div>
       </div>
 
       <div style="display:flex; gap:12px; flex-wrap:wrap;">
-        <button class="btn btn-primary btn-lg pulse-glow" id="submitPracticeBtn">
+        <button type="button" class="btn btn-primary btn-lg pulse-glow" id="submitPracticeBtn">
           Analyze &amp; Get AI Feedback ✨
         </button>
-        <button class="btn btn-outline" id="reRecordBtn">
+        <button type="button" class="btn btn-outline" id="reRecordBtn">
           🔄 Record Again
         </button>
       </div>
@@ -237,46 +292,67 @@ async function renderPractice() {
   setupPracticeEvents();
 }
 
+// ─── Transcript Word Counter Sync Helper ───
+function updateTranscriptWordCount() {
+  const transcriptInput = document.getElementById('transcriptInput');
+  const countEl = document.getElementById('transcriptWordCount');
+  if (!transcriptInput || !countEl) return;
+
+  const words = transcriptInput.value.trim().split(/\s+/).filter(w => w.length > 0);
+  countEl.textContent = `${words.length} word${words.length === 1 ? '' : 's'}`;
+  if (words.length >= 30) {
+    countEl.style.color = 'var(--color-success)';
+    countEl.style.fontWeight = '600';
+  } else {
+    countEl.style.color = 'var(--color-dark-light)';
+    countEl.style.fontWeight = 'normal';
+  }
+}
+
 // ─── Event Setup ───
 function setupPracticeEvents() {
   const toggleBtn = document.getElementById('recordToggleBtn');
   const submitBtn = document.getElementById('submitPracticeBtn');
   const reRecordBtn = document.getElementById('reRecordBtn');
-
-  if (toggleBtn) {
-    toggleBtn.addEventListener('click', toggleRecording);
-  }
-  if (submitBtn) {
-    submitBtn.addEventListener('click', handleSubmitPractice);
-  }
-  if (reRecordBtn) {
-    reRecordBtn.addEventListener('click', () => {
-      resetRecordingUI();
-    });
-  }
-
-  // Live word counter on transcript input
+  const shuffleBtn = document.getElementById('practiceShuffleBtn');
+  const langSelect = document.getElementById('speechLangSelect');
+  const openTypeBtn = document.getElementById('openTypeModeBtn');
+  const sampleBtn = document.getElementById('loadSampleSpeechBtn');
   const transcriptInput = document.getElementById('transcriptInput');
+
+  toggleBtn?.addEventListener('click', toggleRecording);
+  submitBtn?.addEventListener('click', handleSubmitPractice);
+  reRecordBtn?.addEventListener('click', resetRecordingUI);
+  shuffleBtn?.addEventListener('click', window.shufflePracticeTopic);
+
+  langSelect?.addEventListener('change', (e) => {
+    localStorage.setItem('speakdaily_speech_lang', e.target.value);
+    showToast(`Speech language set to ${e.target.options[e.target.selectedIndex].text} 🌐`, 'info', 2500);
+  });
+
+  openTypeBtn?.addEventListener('click', () => {
+    const reviewSection = document.getElementById('reviewSection');
+    reviewSection?.classList.remove('hidden');
+    transcriptInput?.focus();
+    reviewSection?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  });
+
+  sampleBtn?.addEventListener('click', () => {
+    const reviewSection = document.getElementById('reviewSection');
+    reviewSection?.classList.remove('hidden');
+    if (transcriptInput) {
+      transcriptInput.value = "Myself Aarav from Pune. Yesterday I go to meet my cousin brother because he is working since 3 years in an IT company. Actually, I am having a doubt about how to cope up with busy schedules, so we decided to discuss about time management and prepone our weekend trip.";
+      updateTranscriptWordCount();
+    }
+    showToast('Loaded sample speech with Indian-English patterns! Click Analyze ✨', 'info', 3500);
+    reviewSection?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  });
+
   if (transcriptInput) {
-    const updateWordCount = () => {
-      const words = transcriptInput.value.trim().split(/\s+/).filter(w => w.length > 0);
-      const countEl = document.getElementById('transcriptWordCount');
-      if (countEl) {
-        countEl.textContent = `${words.length} words`;
-        if (words.length >= 30) {
-          countEl.style.color = 'var(--color-success)';
-          countEl.style.fontWeight = '600';
-        } else {
-          countEl.style.color = 'var(--color-dark-light)';
-          countEl.style.fontWeight = 'normal';
-        }
-      }
-    };
-    transcriptInput.addEventListener('input', updateWordCount);
-    updateWordCount();
+    transcriptInput.addEventListener('input', updateTranscriptWordCount);
+    updateTranscriptWordCount();
   }
 
-  // Draw idle waveform line on canvas
   initCanvasIdleWave();
 }
 
@@ -286,7 +362,7 @@ function initCanvasIdleWave() {
   if (!canvas) return;
   const ctx = canvas.getContext('2d');
   ctx.clearRect(0, 0, canvas.width, canvas.height);
-  ctx.strokeStyle = 'rgba(108, 99, 255, 0.2)';
+  ctx.strokeStyle = 'rgba(108, 99, 255, 0.25)';
   ctx.lineWidth = 2;
   ctx.beginPath();
   ctx.moveTo(0, canvas.height / 2);
@@ -305,13 +381,25 @@ async function toggleRecording() {
 
 // ─── Start Recording ───
 async function startRecording() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    showToast('Audio recording is not supported in this browser. You can type your speech below.', 'warning');
+    document.getElementById('reviewSection')?.classList.remove('hidden');
+    return;
+  }
+
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     activeAudioStream = stream;
 
+    // Revoke any old recording URL before starting fresh
+    revokeActiveAudioUrl();
+
     // Setup Audio Context for Waveform Analysis
     const AudioContextClass = window.AudioContext || window.webkitAudioContext;
     audioContext = new AudioContextClass();
+    if (audioContext.state === 'suspended') {
+      await audioContext.resume();
+    }
     const source = audioContext.createMediaStreamSource(stream);
     analyserNode = audioContext.createAnalyser();
     analyserNode.fftSize = 64;
@@ -320,7 +408,7 @@ async function startRecording() {
     // Setup MediaRecorder with cross-browser MIME type detection
     audioChunks = [];
     let chosenMime = '';
-    if (typeof MediaRecorder.isTypeSupported === 'function') {
+    if (typeof MediaRecorder !== 'undefined' && typeof MediaRecorder.isTypeSupported === 'function') {
       if (MediaRecorder.isTypeSupported('audio/webm;codecs=opus')) {
         chosenMime = 'audio/webm;codecs=opus';
       } else if (MediaRecorder.isTypeSupported('audio/webm')) {
@@ -347,30 +435,36 @@ async function startRecording() {
     mediaRecorder.onstop = () => {
       const finalType = mediaRecorder.mimeType || chosenMime || 'audio/webm';
       audioBlob = new Blob(audioChunks, { type: finalType });
+      revokeActiveAudioUrl();
       audioUrl = URL.createObjectURL(audioBlob);
+
       const audioPlayback = document.getElementById('audioPlayback');
       if (audioPlayback) {
         audioPlayback.src = audioUrl;
+        audioPlayback.classList.remove('hidden');
       }
 
-      // Update audio download button
+      // Match download extension to recorded format
+      const ext = finalType.includes('mp4') ? 'm4a' : (finalType.includes('ogg') ? 'ogg' : 'webm');
       const dlBtn = document.getElementById('audioDownloadBtn');
       if (dlBtn && audioUrl) {
         dlBtn.href = audioUrl;
+        dlBtn.download = `speakdaily-practice.${ext}`;
         dlBtn.style.display = 'inline-flex';
       }
 
-      // Stop all tracks to release mic hardware
       if (activeAudioStream) {
         activeAudioStream.getTracks().forEach(track => track.stop());
         activeAudioStream = null;
       }
 
-      // Show review section
+      // Show review section and hide live caption box
+      document.getElementById('liveCaptionBox')?.classList.add('hidden');
       document.getElementById('reviewSection')?.classList.remove('hidden');
-      document.getElementById('recordStatusLabel').textContent = 'Recording completed! Listen and review below.';
 
-      // Update mic status pill
+      const statusLabel = document.getElementById('recordStatusLabel');
+      if (statusLabel) statusLabel.textContent = 'Recording completed! Listen and review below.';
+
       const micPill = document.getElementById('micStatusPill');
       const micPillText = document.getElementById('micPillText');
       if (micPill) micPill.classList.remove('recording');
@@ -380,20 +474,15 @@ async function startRecording() {
       if (transcriptInput && recognizedTranscript.trim()) {
         transcriptInput.value = recognizedTranscript.trim();
       } else if (transcriptInput && !transcriptInput.value.trim()) {
-        transcriptInput.value = "Hello, today I want to share my thoughts on this topic. I think English speaking is very important for career and personal growth. I practice speaking daily to build my confidence.";
+        transcriptInput.value = 'Hello, today I want to share my thoughts on this topic. I think English speaking is very important for career and personal growth. I practice speaking daily to build my confidence.';
       }
 
-      // Update word counter
-      if (transcriptInput) {
-        const words = transcriptInput.value.trim().split(/\s+/).filter(w => w.length > 0);
-        const countEl = document.getElementById('transcriptWordCount');
-        if (countEl) countEl.textContent = `${words.length} words`;
-      }
+      updateTranscriptWordCount();
     };
 
     mediaRecorder.start(250);
 
-    // Live Web Speech Recognition (Optional progressive enhancement)
+    // Start Live Web Speech Recognition
     setupSpeechRecognition();
 
     // UI Updates
@@ -402,15 +491,19 @@ async function startRecording() {
     const statusLabel = document.getElementById('recordStatusLabel');
     const micPill = document.getElementById('micStatusPill');
     const micPillText = document.getElementById('micPillText');
+    const captionBox = document.getElementById('liveCaptionBox');
+    const captionText = document.getElementById('liveCaptionText');
 
-    toggleBtn.classList.add('recording');
-    icon.textContent = '⏹️';
-    statusLabel.textContent = 'Listening... Speak clearly. Tap to stop recording.';
-
+    toggleBtn?.classList.add('recording');
+    if (icon) icon.textContent = '⏹️';
+    if (statusLabel) statusLabel.textContent = 'Listening... Speak clearly. Tap to stop recording.';
     if (micPill) micPill.classList.add('recording');
     if (micPillText) micPillText.textContent = 'Listening & Recording Live 🔴';
+    if (captionBox) captionBox.classList.remove('hidden');
+    if (captionText) captionText.textContent = 'Listening for your voice...';
 
-    // Start Timer
+    // Start Timer with user's configured target duration
+    const maxSeconds = getMaxRecordingSeconds();
     recordingSeconds = 0;
     updateTimerDisplay();
     clearInterval(recordingTimer);
@@ -418,36 +511,33 @@ async function startRecording() {
       recordingSeconds++;
       updateTimerDisplay();
 
-      // Alert at 4:30 (270s)
-      if (recordingSeconds === 270) {
+      if (recordingSeconds === Math.max(30, maxSeconds - 30)) {
         showToast('⏱️ 30 seconds left! Wrap up your thoughts smoothly.', 'warning');
       }
 
-      if (recordingSeconds >= 300) { // 5 minutes max
+      if (recordingSeconds >= maxSeconds) {
         stopRecording();
-        showToast('Maximum practice duration reached (5 mins) ⏱️', 'info');
+        showToast(`Maximum practice duration reached (${Math.floor(maxSeconds / 60)} mins) ⏱️`, 'info');
       }
     }, 1000);
 
-    // Start Live Waveform Render Loop
     drawLiveWaveform();
-
-    showToast('Microphone active! Speak naturally 🎙️', 'info');
+    showToast('Microphone active! Speak naturally 🎙️', 'info', 2500);
 
   } catch (err) {
     console.error('Microphone access error:', err);
-    showToast('Microphone access unavailable or denied. You can still type your practice speech below.', 'warning');
+    showToast('Microphone access unavailable or denied. You can type or load sample speech below.', 'warning');
 
     const micPill = document.getElementById('micStatusPill');
     const micPillText = document.getElementById('micPillText');
     if (micPill) micPill.classList.remove('recording');
     if (micPillText) micPillText.textContent = 'Microphone Inactive • Type Speech Below ✍️';
 
-    // Enable manual review section anyway
     document.getElementById('reviewSection')?.classList.remove('hidden');
     const transcriptInput = document.getElementById('transcriptInput');
     if (transcriptInput && !transcriptInput.value.trim()) {
-      transcriptInput.value = "In my opinion, learning English every day helps improve vocabulary and fluency. When I speak with colleagues, I try to express ideas clearly.";
+      transcriptInput.value = 'In my opinion, learning English every day helps improve vocabulary and fluency. When I speak with colleagues, I try to express ideas clearly.';
+      updateTranscriptWordCount();
     }
   }
 }
@@ -461,7 +551,7 @@ function setupSpeechRecognition() {
     speechRecognizer = new SpeechRecognition();
     speechRecognizer.continuous = true;
     speechRecognizer.interimResults = true;
-    speechRecognizer.lang = 'en-US';
+    speechRecognizer.lang = localStorage.getItem('speakdaily_speech_lang') || 'en-IN';
 
     recognizedTranscript = '';
 
@@ -474,9 +564,17 @@ function setupSpeechRecognition() {
           interim += event.results[i][0].transcript;
         }
       }
+
+      const fullLiveText = (recognizedTranscript + interim).trim();
       const transcriptInput = document.getElementById('transcriptInput');
       if (transcriptInput) {
-        transcriptInput.value = (recognizedTranscript + interim).trim();
+        transcriptInput.value = fullLiveText;
+        updateTranscriptWordCount();
+      }
+
+      const captionText = document.getElementById('liveCaptionText');
+      if (captionText && fullLiveText) {
+        captionText.textContent = fullLiveText;
       }
     };
 
@@ -493,10 +591,9 @@ function setupSpeechRecognition() {
 // ─── Stop Recording ───
 function stopRecording() {
   if (mediaRecorder && mediaRecorder.state === 'recording') {
-    mediaRecorder.stop();
+    try { mediaRecorder.stop(); } catch (e) { }
   }
 
-  // Ensure mic tracks are shut off immediately
   if (activeAudioStream) {
     try {
       activeAudioStream.getTracks().forEach(track => track.stop());
@@ -506,9 +603,11 @@ function stopRecording() {
 
   if (speechRecognizer) {
     try { speechRecognizer.stop(); } catch (e) { }
+    speechRecognizer = null;
   }
 
   clearInterval(recordingTimer);
+  recordingTimer = null;
 
   if (animationFrameId) {
     cancelAnimationFrame(animationFrameId);
@@ -517,26 +616,26 @@ function stopRecording() {
 
   const toggleBtn = document.getElementById('recordToggleBtn');
   const icon = document.getElementById('recordIcon');
-  if (toggleBtn) {
-    toggleBtn.classList.remove('recording');
-  }
-  if (icon) {
-    icon.textContent = '🎙️';
-  }
+  toggleBtn?.classList.remove('recording');
+  if (icon) icon.textContent = '🎙️';
 
   if (audioContext && audioContext.state !== 'closed') {
-    audioContext.close();
+    audioContext.close().catch(() => { });
+    audioContext = null;
   }
 }
 
 // ─── Reset Recording UI ───
 function resetRecordingUI() {
   stopRecording();
+  revokeActiveAudioUrl();
   audioChunks = [];
   audioBlob = null;
-  audioUrl = null;
   recordingSeconds = 0;
   recognizedTranscript = '';
+
+  const maxSeconds = getMaxRecordingSeconds();
+  const maxMins = Math.floor(maxSeconds / 60);
 
   const timerEl = document.getElementById('recordTimerDisplay');
   const barEl = document.getElementById('timerProgressBar');
@@ -545,6 +644,9 @@ function resetRecordingUI() {
   const micPill = document.getElementById('micStatusPill');
   const micPillText = document.getElementById('micPillText');
   const dlBtn = document.getElementById('audioDownloadBtn');
+  const audioPlayback = document.getElementById('audioPlayback');
+  const statusLabel = document.getElementById('recordStatusLabel');
+  const transcriptInput = document.getElementById('transcriptInput');
 
   if (timerEl) {
     timerEl.textContent = '00:00';
@@ -554,24 +656,33 @@ function resetRecordingUI() {
     barEl.style.width = '0%';
     barEl.classList.remove('warning');
   }
-  if (minMaxEl) minMaxEl.textContent = '00:00 / 05:00';
-  if (remainingEl) remainingEl.textContent = '5m 00s remaining';
+  if (minMaxEl) minMaxEl.textContent = `00:00 / ${formatDurationMMSS(maxSeconds)}`;
+  if (remainingEl) remainingEl.textContent = `${maxMins}m 00s remaining`;
   if (micPill) micPill.classList.remove('recording');
   if (micPillText) micPillText.textContent = 'Microphone Ready • Tap to Speak';
   if (dlBtn) dlBtn.style.display = 'none';
+  if (audioPlayback) {
+    audioPlayback.removeAttribute('src');
+    audioPlayback.classList.add('hidden');
+  }
+  if (statusLabel) statusLabel.textContent = 'Tap the microphone to begin speaking';
 
-  document.getElementById('recordStatusLabel').textContent = 'Tap the microphone to start speaking';
+  document.getElementById('liveCaptionBox')?.classList.add('hidden');
   document.getElementById('reviewSection')?.classList.add('hidden');
   document.getElementById('feedbackSection')?.classList.add('hidden');
-  document.getElementById('transcriptInput').value = '';
+
+  if (transcriptInput) {
+    transcriptInput.value = '';
+    updateTranscriptWordCount();
+  }
   initCanvasIdleWave();
 }
 
 // ─── Timer Display ───
 function updateTimerDisplay() {
-  const mins = Math.floor(recordingSeconds / 60);
-  const secs = recordingSeconds % 60;
-  const formatted = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  const maxSeconds = getMaxRecordingSeconds();
+  const warningAt = Math.max(30, maxSeconds - 30);
+  const formatted = formatDurationMMSS(recordingSeconds);
 
   const timerEl = document.getElementById('recordTimerDisplay');
   const barEl = document.getElementById('timerProgressBar');
@@ -580,29 +691,21 @@ function updateTimerDisplay() {
 
   if (timerEl) {
     timerEl.textContent = formatted;
-    if (recordingSeconds >= 270) {
-      timerEl.classList.add('timer-warning');
-    } else {
-      timerEl.classList.remove('timer-warning');
-    }
+    timerEl.classList.toggle('timer-warning', recordingSeconds >= warningAt);
   }
 
   if (barEl) {
-    const pct = Math.min(100, Math.round((recordingSeconds / 300) * 100));
+    const pct = Math.min(100, Math.round((recordingSeconds / maxSeconds) * 100));
     barEl.style.width = `${pct}%`;
-    if (recordingSeconds >= 270) {
-      barEl.classList.add('warning');
-    } else {
-      barEl.classList.remove('warning');
-    }
+    barEl.classList.toggle('warning', recordingSeconds >= warningAt);
   }
 
   if (minMaxEl) {
-    minMaxEl.textContent = `${formatted} / 05:00`;
+    minMaxEl.textContent = `${formatted} / ${formatDurationMMSS(maxSeconds)}`;
   }
 
   if (remainingEl) {
-    const remSec = Math.max(0, 300 - recordingSeconds);
+    const remSec = Math.max(0, maxSeconds - recordingSeconds);
     const remMins = Math.floor(remSec / 60);
     const remS = remSec % 60;
     remainingEl.textContent = `${remMins}m ${String(remS).padStart(2, '0')}s remaining`;
@@ -619,6 +722,7 @@ function drawLiveWaveform() {
   const dataArray = new Uint8Array(bufferLength);
 
   function renderFrame() {
+    if (!analyserNode) return;
     animationFrameId = requestAnimationFrame(renderFrame);
     analyserNode.getByteFrequencyData(dataArray);
 
@@ -628,14 +732,14 @@ function drawLiveWaveform() {
     let x = 0;
 
     for (let i = 0; i < bufferLength; i++) {
-      const barHeight = (dataArray[i] / 255) * canvas.height * 0.9;
+      const barHeight = Math.max(3, (dataArray[i] / 255) * canvas.height * 0.9);
 
       const gradient = ctx.createLinearGradient(0, canvas.height - barHeight, 0, canvas.height);
       gradient.addColorStop(0, '#FF6584');
       gradient.addColorStop(1, '#6C63FF');
 
       ctx.fillStyle = gradient;
-      ctx.fillRect(x, canvas.height - barHeight, barWidth - 1, barHeight);
+      ctx.fillRect(x, canvas.height - barHeight, Math.max(2, barWidth - 2), barHeight);
 
       x += barWidth;
     }
@@ -645,163 +749,189 @@ function drawLiveWaveform() {
 }
 
 // ─── Client-Side AI Feedback Engine ───
-function generateClientAIFeedback(transcript) {
+function generateClientAIFeedback(transcript, durationSeconds = 45) {
   const text = transcript.trim();
   const words = text.split(/\s+/).filter(w => w.length > 0);
   const wordCount = words.length;
 
   const corrections = [];
+  const seenWrong = new Set();
   let grammarDeductions = 0;
-  let fluencyDeductions = 0;
 
-  // 1. Common Hindi-English / Indianisms & Grammar Mistakes
+  // Common Hindi-English / Indianisms & Standard Grammar Rules
   const rules = [
     {
-      regex: /\b(I am having|she is having|he is having)\s+(a|an|two|three|\d+)?\s*(car|bike|doubt|question|laptop|house|mobile|phone|sister|brother|problem)\b/i,
+      regex: /\b(I am having|she is having|he is having)\s+(a|an|two|three|\d+)?\s*(car|bike|doubt|question|laptop|house|mobile|phone|sister|brother|problem|idea)\b/gi,
       find: (m) => m[0],
       replace: (m) => m[0].replace(/is having|am having/i, m[0].toLowerCase().includes('she') || m[0].toLowerCase().includes('he') ? 'has' : 'have'),
       explanation: 'Use simple present tense ("have" or "has") for permanent possession or states, not present continuous ("am having").'
     },
     {
-      regex: /\b(he|she|it|everyone|somebody|nobody|each)\s+(don't|dont)\b/i,
+      regex: /\b(he|she|it|everyone|somebody|nobody|each)\s+(don't|dont)\b/gi,
       find: (m) => m[0],
       replace: (m) => m[0].replace(/don't|dont/i, "doesn't"),
       explanation: 'Subject-verb agreement: Third-person singular subjects take "doesn\'t" instead of "don\'t".'
     },
     {
-      regex: /\b(myself\s+[A-Z][a-z]+)\b/,
+      regex: /\b(myself\s+[a-z]{2,})\b/gi,
       find: (m) => m[0],
-      replace: (m) => `My name is ${m[0].replace(/myself\s+/i, '')}`,
+      replace: (m) => {
+        const rawName = m[0].replace(/myself\s+/i, '').trim();
+        const capName = rawName.charAt(0).toUpperCase() + rawName.slice(1);
+        return `My name is ${capName}`;
+      },
       explanation: 'Avoid introducing yourself as "Myself [Name]". Prefer "My name is..." or "I am...".'
     },
     {
-      regex: /\b(kindly\s+do\s+the\s+needful)\b/i,
+      regex: /\b(kindly\s+do\s+the\s+needful)\b/gi,
       find: (m) => m[0],
       replace: () => 'please look into this / could you please assist',
-      explanation: '"Do the needful" is dated Indian bureaucratic English. Use "Please look into this" or "Could you assist with this?".'
+      explanation: '"Do the needful" is dated formal Indian English. Use "Please look into this" or "Could you assist with this?".'
     },
     {
-      regex: /\b(revert\s+back)\b/i,
+      regex: /\b(revert\s+back|return\s+back)\b/gi,
       find: (m) => m[0],
-      replace: () => 'reply / get back',
-      explanation: '"Revert" already means return or go back. Saying "revert back" is redundant.'
+      replace: (m) => m[0].toLowerCase().includes('return') ? 'return / send back' : 'reply / get back',
+      explanation: '"Revert" and "return" already imply "back". Saying "revert back" or "return back" is redundant.'
     },
     {
-      regex: /\b(repeat\s+again)\b/i,
+      regex: /\b(repeat\s+again)\b/gi,
       find: (m) => m[0],
       replace: () => 'repeat / say that again',
       explanation: '"Repeat" already means to say again. Avoid using "repeat again".'
     },
     {
-      regex: /\b(passed\s+out\s+from\s+college|pass\s+out\s+from\s+college)\b/i,
+      regex: /\b(passed\s+out\s+from\s+college|pass\s+out\s+from\s+college)\b/gi,
       find: (m) => m[0],
       replace: () => 'graduated from college',
-      explanation: '"Pass out" in standard English means to lose consciousness or faint. Use "graduated from college".'
+      explanation: '"Pass out" in international English means to lose consciousness. Use "graduated from college".'
     },
     {
-      regex: /\b(one\s+of\s+my\s+friend)\b/i,
+      regex: /\b(one\s+of\s+my\s+friend)\b/gi,
       find: (m) => m[0],
       replace: () => 'one of my friends',
       explanation: 'After "one of my...", the noun must be plural ("friends").'
     },
     {
-      regex: /\b(discuss\s+about)\b/i,
+      regex: /\b(discuss\s+about)\b/gi,
       find: (m) => m[0],
       replace: () => 'discuss',
-      explanation: '"Discuss" takes a direct object without "about" (e.g., "let\'s discuss the topic").'
+      explanation: '"Discuss" takes a direct object without "about" (e.g., "let\'s discuss time management").'
     },
     {
-      regex: /\b(order\s+for\s+(food|coffee|tea|lunch|dinner))\b/i,
+      regex: /\b(order\s+for\s+(food|coffee|tea|lunch|dinner))\b/gi,
       find: (m) => m[0],
-      replace: (m) => m[0].replace('order for', 'order'),
-      explanation: 'Use "order" directly without "for" when ordering items.'
+      replace: (m) => m[0].replace(/order\s+for/i, 'order'),
+      explanation: 'Use "order" directly without "for" when ordering food or items.'
     },
     {
-      regex: /\b(married\s+with)\b/i,
+      regex: /\b(married\s+with)\b/gi,
       find: (m) => m[0],
       replace: () => 'married to',
-      explanation: 'In English, someone is "married to" someone, not "married with".'
+      explanation: 'In standard English, someone is "married to" someone, not "married with".'
     },
     {
-      regex: /\b(good\s+in\s+English|good\s+in\s+speaking)\b/i,
+      regex: /\b(good\s+in\s+(?:English|speaking|writing|math|coding))\b/gi,
       find: (m) => m[0],
-      replace: (m) => m[0].replace('good in', 'good at'),
+      replace: (m) => m[0].replace(/good\s+in/i, 'good at'),
       explanation: 'Use the preposition "at" with skills or abilities: "good at English".'
     },
     {
-      regex: /\b(listen\s+music)\b/i,
+      regex: /\b(listen\s+music)\b/gi,
       find: (m) => m[0],
       replace: () => 'listen to music',
       explanation: 'The verb "listen" requires the preposition "to" before an object.'
     },
     {
-      regex: /\b(don't\s+have\s+no|didn't\s+see\s+nobody|can't\s+find\s+nothing)\b/i,
+      regex: /\b(more\s+better|more\s+faster|more\s+easier)\b/gi,
       find: (m) => m[0],
-      replace: (m) => m[0].replace('no', 'any').replace('nobody', 'anybody').replace('nothing', 'anything'),
+      replace: (m) => m[0].replace(/more\s+/i, ''),
+      explanation: 'Avoid double comparatives. Simply use "better", "faster", or "easier".'
+    },
+    {
+      regex: /\b(didn't\s+(?:went|came|ate|saw|did))\b/gi,
+      find: (m) => m[0],
+      replace: (m) => m[0]
+        .replace(/went/i, 'go')
+        .replace(/came/i, 'come')
+        .replace(/ate/i, 'eat')
+        .replace(/saw/i, 'see')
+        .replace(/did/i, 'do'),
+      explanation: 'After "didn\'t", always use the base form of the verb (e.g., "didn\'t go", not "didn\'t went").'
+    },
+    {
+      regex: /\b(don't\s+have\s+no|didn't\s+see\s+nobody|can't\s+find\s+nothing)\b/gi,
+      find: (m) => m[0],
+      replace: (m) => m[0].replace(/no\b/i, 'any').replace(/nobody/i, 'anybody').replace(/nothing/i, 'anything'),
       explanation: 'Avoid double negatives in English. Use "any / anybody / anything" instead.'
     },
     {
-      regex: /\b(yesterday\s+I\s+go|yesterday\s+he\s+come|yesterday\s+we\s+meet)\b/i,
+      regex: /\b(yesterday\s+(?:I|he|she|we|they)\s+(?:go|come|meet|eat|see))\b/gi,
       find: (m) => m[0],
-      replace: (m) => m[0].replace('go', 'went').replace('come', 'came').replace('meet', 'met'),
+      replace: (m) => m[0]
+        .replace(/\bgo\b/i, 'went')
+        .replace(/\bcome\b/i, 'came')
+        .replace(/\bmeet\b/i, 'met')
+        .replace(/\beat\b/i, 'ate')
+        .replace(/\bsee\b/i, 'saw'),
       explanation: 'Use past tense verbs when referring to past time expressions like "yesterday".'
     },
     {
-      regex: /\b(cousin\s+(?:brother|sister|brothers|sisters))\b/i,
+      regex: /\b(cousin\s+(?:brother|sister|brothers|sisters))\b/gi,
       find: (m) => m[0],
-      replace: (m) => m[0].toLowerCase().includes('brother') ? 'cousin (male relative)' : 'cousin (female relative)',
-      explanation: 'In standard English, refer to them simply as your "cousin". Gender is clear from context.'
+      replace: (m) => m[0].toLowerCase().includes('brother') ? 'my cousin' : 'my cousin',
+      explanation: 'In standard English, refer to them simply as "my cousin" instead of "cousin brother/sister".'
     },
     {
-      regex: /\b(cope\s+up\s+with)\b/i,
+      regex: /\b(cope\s+up\s+with)\b/gi,
       find: (m) => m[0],
       replace: () => 'cope with',
       explanation: 'The standard English idiom is "cope with", not "cope up with".'
     },
     {
-      regex: /\b(out\s+of\s+station)\b/i,
+      regex: /\b(out\s+of\s+station)\b/gi,
       find: (m) => m[0],
       replace: () => 'out of town / away',
       explanation: '"Out of station" is an Indian English colloquialism. Use "out of town" or "away".'
     },
     {
-      regex: /\b(prepone|preponed|preponing)\b/i,
+      regex: /\b(prepone|preponed|preponing)\b/gi,
       find: (m) => m[0],
       replace: (m) => m[0].toLowerCase().includes('ed') ? 'rescheduled earlier / moved up' : 'move up / reschedule earlier',
       explanation: '"Prepone" is unique to Indian English. In international English, prefer "reschedule earlier" or "move up".'
     },
     {
-      regex: /\b(what\s+is\s+your\s+good\s+name|your\s+good\s+name)\b/i,
+      regex: /\b(what\s+is\s+your\s+good\s+name|your\s+good\s+name)\b/gi,
       find: (m) => m[0],
-      replace: () => 'what is your name / your name',
+      replace: () => 'what is your name',
       explanation: 'Direct translation of "Aapka shubh naam". In natural English, simply say "What is your name?".'
     },
     {
-      regex: /\b(give\s+(?:an?\s+)?exam|giving\s+(?:an?\s+)?exam|gave\s+(?:an?\s+)?exam)\b/i,
+      regex: /\b(give\s+(?:an?\s+)?exam|giving\s+(?:an?\s+)?exam|gave\s+(?:an?\s+)?exam)\b/gi,
       find: (m) => m[0],
       replace: (m) => m[0].replace(/give|giving|gave/i, m[0].toLowerCase().includes('ing') ? 'taking' : (m[0].toLowerCase().includes('gave') ? 'took' : 'take')),
-      explanation: 'Students "take an exam" or "sit for an exam". Teachers or schools "give" or administer the exam.'
+      explanation: 'Students "take an exam" or "sit for an exam". Teachers or schools "give" or administer exams.'
     },
     {
-      regex: /\b(pay\s+attention\s+on)\b/i,
+      regex: /\b(pay\s+attention\s+on)\b/gi,
       find: (m) => m[0],
       replace: () => 'pay attention to',
       explanation: 'In English, you pay attention "to" something, not "on" something.'
     },
     {
-      regex: /\b((?:working|living|studying|waiting)\s+since\s+(\d+|two|three|four|five|several)\s+(?:years|months|days|hours))\b/i,
+      regex: /\b((?:working|living|studying|waiting)\s+since\s+(?:\d+|two|three|four|five|several)\s+(?:years|months|days|hours))\b/gi,
       find: (m) => m[0],
-      replace: (m) => m[0].replace('since', 'for'),
-      explanation: 'Use "for" with durations of time ("for 2 years"), and "since" only with specific starting points ("since 2022").'
+      replace: (m) => m[0].replace(/\bsince\b/i, 'for'),
+      explanation: 'Use "for" with durations of time ("for 3 years"), and "since" only with specific starting points ("since 2022").'
     },
     {
-      regex: /\b(do\s+one\s+thing)\b/i,
+      regex: /\b(do\s+one\s+thing)\b/gi,
       find: (m) => m[0],
       replace: () => 'try this / here is an idea',
       explanation: 'Literal translation of "Ek kaam karo". In conversational English, prefer "Here is what we can do" or "Why don\'t you try...".'
     },
     {
-      regex: /\b(charge\s+my\s+mobile)\b/i,
+      regex: /\b(charge\s+my\s+mobile)\b/gi,
       find: (m) => m[0],
       replace: () => 'charge my phone',
       explanation: 'Native English speakers almost universally say "charge my phone".'
@@ -809,70 +939,92 @@ function generateClientAIFeedback(transcript) {
   ];
 
   for (const rule of rules) {
-    const match = text.match(rule.regex);
-    if (match) {
-      corrections.push({
-        wrong: rule.find(match),
-        correct: rule.replace(match),
-        explanation: rule.explanation
-      });
-      grammarDeductions += 12;
-      if (corrections.length >= 4) break;
+    rule.regex.lastIndex = 0;
+    let match;
+    while ((match = rule.regex.exec(text)) !== null) {
+      const wrongText = rule.find(match);
+      const key = wrongText.toLowerCase();
+      if (!seenWrong.has(key)) {
+        seenWrong.add(key);
+        corrections.push({
+          wrong: wrongText,
+          correct: rule.replace(match),
+          explanation: rule.explanation
+        });
+        grammarDeductions += 9;
+      }
+      if (corrections.length >= 8) break;
     }
+    if (corrections.length >= 8) break;
   }
 
-  // 2. Vocabulary scoring (Unique words + variety)
-  const uniqueWords = new Set(words.map(w => w.toLowerCase()));
+  // Vocabulary richness & complexity
+  const normalizedWords = words.map(w => w.toLowerCase().replace(/[^a-z']/g, '')).filter(Boolean);
+  const uniqueWords = new Set(normalizedWords);
   const lexicalDiversity = wordCount > 0 ? (uniqueWords.size / wordCount) : 0;
-  const longWords = words.filter(w => w.length >= 7).length;
-  let vocabScore = Math.min(95, Math.max(50, Math.round(55 + (lexicalDiversity * 25) + (longWords * 3))));
+  const longWords = normalizedWords.filter(w => w.length >= 7).length;
 
-  // 3. Fluency & Filler word detection
+  // Fluency & Filler words
   const fillerRegex = /\b(um|uh|err|like|you know|actually|basically|so yeah|sort of|kind of)\b/gi;
   const fillerMatches = text.match(fillerRegex) || [];
   const fillerCount = fillerMatches.length;
 
-  fluencyDeductions = Math.min(30, fillerCount * 4);
+  const fluencyDeductions = Math.min(28, fillerCount * 4);
   const sentenceCount = (text.match(/[.!?]+/g) || []).length || 1;
   const wordsPerSentence = wordCount / sentenceCount;
 
-  let fluencyScore = 85;
-  if (wordsPerSentence < 5) fluencyScore -= 15; // too short/fragmented
-  if (wordsPerSentence > 30) fluencyScore -= 10; // overly run-on
-  fluencyScore = Math.max(45, Math.min(95, fluencyScore - fluencyDeductions));
+  // Connectors boost
+  const connectors = [
+    'however', 'moreover', 'furthermore', 'therefore', 'because',
+    'although', 'since', 'while', 'for example', 'in my opinion', 'finally'
+  ];
+  const lowerText = text.toLowerCase();
+  const connectorCount = connectors.filter(c => lowerText.includes(c)).length;
 
-  // 4. Grammar score
-  let grammarScore = Math.max(40, Math.min(98, 92 - grammarDeductions));
+  let fluencyScore = 82 + Math.min(12, connectorCount * 4) + (wordCount >= 35 ? 6 : 0);
+  if (wordsPerSentence < 5) fluencyScore -= 12;
+  if (wordsPerSentence > 30) fluencyScore -= 8;
+  fluencyScore = Math.max(45, Math.min(96, fluencyScore - fluencyDeductions));
 
-  // 5. Pronunciation score (estimated from flow & transcript completeness)
-  let pronunciationScore = Math.min(94, Math.max(65, Math.round((grammarScore * 0.4) + (fluencyScore * 0.6) + 4)));
+  // Grammar score
+  const grammarScore = Math.max(38, Math.min(98, 94 - grammarDeductions));
 
-  // 6. Overall weighted score
+  // Pronunciation / Articulation Proxy (deterministic)
+  const articulationBonus = Math.min(8, Math.round((longWords / Math.max(1, wordCount)) * 40));
+  const pronunciationScore = Math.min(96, Math.max(60, Math.round((grammarScore * 0.4) + (fluencyScore * 0.55) + articulationBonus)));
+
+  // Overall composite score
   const overallScore = Math.round((grammarScore * 0.35) + (fluencyScore * 0.35) + (pronunciationScore * 0.30));
 
-  // 7. Suggestions & Encouraging message
+  // Estimated Speaking Pace (WPM)
+  const wpm = Math.max(40, Math.min(220, Math.round((wordCount / Math.max(15, durationSeconds)) * 60)));
+
+  // Suggestions & Encouraging message
   const suggestions = [];
-  if (fillerCount > 2) {
-    suggestions.push(`Notice you used ${fillerCount} filler words ("${fillerMatches.slice(0, 3).join('", "')}"). Practice pausing in silence instead of saying "um" or "like".`);
+  if (wordCount < 30) {
+    suggestions.push('Try expanding your answer to at least 40-50 words with specific details or personal examples.');
+  }
+  if (fillerCount > 1) {
+    suggestions.push(`Notice you used ${fillerCount} filler word${fillerCount > 1 ? 's' : ''} ("${[...new Set(fillerMatches)].slice(0, 3).join('", "')}"). Practice pausing silently for half a second instead.`);
   }
   if (lexicalDiversity < 0.6 && wordCount > 20) {
-    suggestions.push('Try incorporating more descriptive adjectives (e.g., instead of "good", try "remarkable", "effective", or "valuable").');
+    suggestions.push('Try incorporating richer descriptive words (e.g., instead of "good", try "effective", "meaningful", or "rewarding").');
   }
   if (corrections.length > 0) {
-    suggestions.push('Review the highlighted corrections above and practice saying the corrected phrases out loud 3 times.');
+    suggestions.push('Click the 🔊 Listen button on each highlighted correction above and repeat the natural version out loud 3 times.');
   } else {
-    suggestions.push('Great grammatical precision! To level up, try expanding on *why* with connectors like "furthermore", "on the other hand", or "consequently".');
+    suggestions.push('Great grammatical precision! To push toward 95%+, connect ideas using phrases like "furthermore", "on the other hand", or "as a result".');
   }
 
   let encouragingMessage = '';
   if (overallScore >= 85) {
     encouragingMessage = 'Outstanding performance! 🎉 Your ideas flowed naturally, and your sentence construction was sharp and articulate. Keep this momentum going!';
   } else if (overallScore >= 70) {
-    encouragingMessage = 'Great work! 👍 You expressed your ideas clearly and confidently. Focus on polishing the few highlighted phrases to sound even more natural.';
+    encouragingMessage = 'Great work! 👍 You expressed your ideas clearly and confidently. Focus on polishing the highlighted phrases to sound even more natural.';
   } else if (overallScore >= 55) {
-    encouragingMessage = 'Good effort! 🌱 Every speaking session strengthens your speaking muscle. Review the corrections, say them aloud, and try another quick round tomorrow.';
+    encouragingMessage = 'Good effort! 🌱 Every session strengthens your English speaking muscle. Listen to the corrections, repeat them aloud, and keep going!';
   } else {
-    encouragingMessage = 'Well done on completing the session! 💪 Speaking is a muscle that grows with daily practice. Focus on short, clear sentences and keep practicing!';
+    encouragingMessage = 'Well done on completing this session! 💪 Speaking fluently is built day by day. Practice short, clear sentences and notice those subtle Hindi-English habits!';
   }
 
   return {
@@ -880,36 +1032,37 @@ function generateClientAIFeedback(transcript) {
     fluency_score: fluencyScore,
     pronunciation_score: pronunciationScore,
     overall_score: overallScore,
+    word_count: wordCount,
+    wpm: wpm,
+    filler_count: fillerCount,
     corrections: corrections,
     suggestions: suggestions,
     encouraging_message: encouragingMessage
   };
 }
+window.generateClientAIFeedback = generateClientAIFeedback;
 
-// ─── Submit Practice & Save to Supabase ───
+// ─── Submit Practice & Save to Cloud / Local ───
 async function handleSubmitPractice() {
   const submitBtn = document.getElementById('submitPracticeBtn');
   const transcriptInput = document.getElementById('transcriptInput');
   const transcript = transcriptInput ? transcriptInput.value.trim() : '';
 
   if (!transcript || transcript.length < 10) {
-    showToast('Please provide or type at least a sentence of what you said!', 'warning');
+    showToast('Please speak or type at least a full sentence (10+ characters)!', 'warning');
     return;
   }
 
   submitBtn.classList.add('loading');
+  submitBtn.disabled = true;
   submitBtn.innerHTML = '<span class="spinner"></span> Analyzing speech &amp; grammar...';
 
   try {
-    // 1. Generate client-side AI analysis
-    const feedback = generateClientAIFeedback(transcript);
-
     const sessionDuration = Math.max(15, recordingSeconds || 45);
+    const feedback = generateClientAIFeedback(transcript, sessionDuration);
     const topicId = activeTopic?.id || null;
+    const nowIso = new Date().toISOString();
 
-    let savedSessionId = null;
-
-    // 2. Save session to Supabase if authenticated
     if (AppState.user) {
       try {
         if (AppState.isLocalMode || AppState.user.id.startsWith('local_')) {
@@ -922,18 +1075,17 @@ async function handleSubmitPractice() {
             topic_category: activeTopic?.category || 'General',
             transcript: transcript,
             duration_seconds: sessionDuration,
-            created_at: new Date().toISOString(),
+            created_at: nowIso,
             ai_feedback: feedback
           });
           localStorage.setItem('speakdaily_user_sessions_' + AppState.user.id, JSON.stringify(userSessions.slice(0, 50)));
 
-          // Update local profile stats
+          // Compute accurate daily streak from all session dates
           const prof = JSON.parse(localStorage.getItem('speakdaily_profile_' + AppState.user.id) || '{}');
-          prof.total_sessions = (prof.total_sessions || 0) + 1;
-          prof.streak_count = (prof.streak_count || 0) + 1;
-          prof.updated_at = new Date().toISOString();
+          prof.total_sessions = userSessions.length;
+          prof.streak_count = computeStreakFromDates(userSessions.map(s => s.created_at));
+          prof.updated_at = nowIso;
           localStorage.setItem('speakdaily_profile_' + AppState.user.id, JSON.stringify(prof));
-          savedSessionId = newLocalId;
         } else {
           const isUuid = (val) => typeof val === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(val);
           const sessionPayload = {
@@ -951,7 +1103,6 @@ async function handleSubmitPractice() {
             .select('id')
             .single();
 
-          // If topic_title is rejected by unmigrated DB, retry without topic_title
           if (sessError && sessError.message && sessError.message.includes('topic_title')) {
             delete sessionPayload.topic_title;
             const retryRes = await supabase
@@ -963,16 +1114,11 @@ async function handleSubmitPractice() {
             sessError = retryRes.error;
           }
 
-          if (sessError) {
-            console.warn('Session insert error:', sessError);
-          } else if (sessionData) {
-            savedSessionId = sessionData.id;
-
-            // Save feedback to ai_feedback table
-            const { error: fbError } = await supabase
+          if (!sessError && sessionData) {
+            await supabase
               .from('ai_feedback')
               .insert({
-                session_id: savedSessionId,
+                session_id: sessionData.id,
                 grammar_score: feedback.grammar_score,
                 fluency_score: feedback.fluency_score,
                 pronunciation_score: feedback.pronunciation_score,
@@ -982,63 +1128,59 @@ async function handleSubmitPractice() {
                 encouraging_message: feedback.encouraging_message
               });
 
-            if (fbError) console.warn('Feedback insert error:', fbError);
+            const { data: userSessions } = await supabase
+              .from('practice_sessions')
+              .select('created_at')
+              .eq('user_id', AppState.user.id);
 
-            // Update streak & total sessions in profiles
-            const { data: prof } = await supabase
+            const trueStreak = computeStreakFromDates((userSessions || []).map(s => s.created_at));
+
+            await supabase
               .from('profiles')
-              .select('streak_count, total_sessions')
-              .eq('id', AppState.user.id)
-              .maybeSingle();
-
-            if (prof) {
-              await supabase
-                .from('profiles')
-                .update({
-                  total_sessions: (prof.total_sessions || 0) + 1,
-                  streak_count: (prof.streak_count || 0) + 1,
-                  updated_at: new Date().toISOString()
-                })
-                .eq('id', AppState.user.id);
-            }
+              .update({
+                total_sessions: (userSessions || []).length,
+                streak_count: Math.max(1, trueStreak),
+                updated_at: nowIso
+              })
+              .eq('id', AppState.user.id);
           }
         }
       } catch (dbErr) {
         console.warn('DB save warning (running in client mode):', dbErr);
       }
     } else {
-      // Guest mode: save locally so user doesn't lose their evaluation
+      // Guest mode: save locally
       try {
         const guestSessions = JSON.parse(localStorage.getItem('speakdaily_guest_sessions') || '[]');
         guestSessions.unshift({
           id: 'guest-' + Date.now(),
-          created_at: new Date().toISOString(),
+          created_at: nowIso,
           duration_seconds: sessionDuration,
           transcript: transcript,
           topic_title: activeTopic?.title || 'Daily Practice Session',
           topic_category: activeTopic?.category || 'General',
           feedback: feedback
         });
-        localStorage.setItem('speakdaily_guest_sessions', JSON.stringify(guestSessions.slice(0, 5)));
+        localStorage.setItem('speakdaily_guest_sessions', JSON.stringify(guestSessions.slice(0, 10)));
       } catch (storageErr) {
         console.warn('Guest localStorage save error:', storageErr);
       }
     }
 
-    // 3. Render Feedback Results UI
     showFeedbackResults(feedback);
 
     if (feedback.overall_score >= 80) {
       showConfetti();
     }
 
-    showToast('Analysis ready! Check your feedback below 🌟', 'success');
+    showToast('Analysis ready! Check your detailed feedback below 🌟', 'success');
 
   } catch (err) {
     console.error('Submit practice error:', err);
     showToast('Analysis error: ' + (err.message || 'Please try again'), 'error');
   } finally {
     submitBtn.classList.remove('loading');
+    submitBtn.disabled = false;
     submitBtn.innerHTML = 'Analyze &amp; Get AI Feedback ✨';
   }
 }
@@ -1050,18 +1192,23 @@ function showFeedbackResults(feedback) {
 
   container.classList.remove('hidden');
 
-  // Corrections HTML
+  // Corrections HTML with interactive Listen TTS button
   let correctionsHtml = '';
   if (feedback.corrections && feedback.corrections.length > 0) {
     correctionsHtml = `
-      <h3 class="mb-2">💡 Key Grammar &amp; Phrasing Corrections</h3>
+      <h3 class="mb-2">💡 Key Grammar &amp; Phrasing Corrections (${feedback.corrections.length})</h3>
       <div class="corrections-list">
-        ${feedback.corrections.map(c => `
+        ${feedback.corrections.map((c, idx) => `
           <div class="correction-item">
-            <div>
-              <span class="wrong">${escapeHtml(c.wrong)}</span>
-              <span class="correction-arrow">➔</span>
-              <span class="correct">${escapeHtml(c.correct)}</span>
+            <div class="correction-item-top">
+              <div>
+                <span class="wrong">${escapeHtml(c.wrong)}</span>
+                <span class="correction-arrow">➔</span>
+                <span class="correct">${escapeHtml(c.correct)}</span>
+              </div>
+              <button type="button" class="btn-listen-phrase" data-speak-idx="${idx}" title="Hear natural pronunciation">
+                🔊 Listen
+              </button>
             </div>
             <div class="explanation">${escapeHtml(c.explanation)}</div>
           </div>
@@ -1073,7 +1220,7 @@ function showFeedbackResults(feedback) {
       <div class="encouraging-msg mb-3" style="background: rgba(0,184,148,0.08); border-color: var(--color-success);">
         <span class="emoji">🎯</span>
         <div>
-          <strong>Flawless grammar!</strong> No major structural or prepositional mistakes detected in this transcript.
+          <strong>Flawless grammar!</strong> No Indianisms or prepositional mistakes detected in this transcript.
         </div>
       </div>
     `;
@@ -1093,7 +1240,7 @@ function showFeedbackResults(feedback) {
   // SVG Circular Meter generator
   const makeCircle = (label, score, color, desc) => {
     const radius = 32;
-    const circ = 2 * Math.PI * radius; // ~201
+    const circ = 2 * Math.PI * radius;
     const offset = circ - (score / 100) * circ;
     return `
       <div class="glass-card score-card">
@@ -1116,7 +1263,12 @@ function showFeedbackResults(feedback) {
   container.innerHTML = `
     <div class="text-center mb-3">
       <h2>🎉 Session Feedback</h2>
-      <p class="text-muted">Here is how you performed on this practice session:</p>
+      <p class="text-muted">Here is your detailed English speaking breakdown:</p>
+      <div class="feedback-meta-pills">
+        <span class="feedback-meta-pill">📝 ${feedback.word_count || 0} words</span>
+        <span class="feedback-meta-pill">⚡ ~${feedback.wpm || 110} WPM pace</span>
+        <span class="feedback-meta-pill">💬 ${feedback.filler_count || 0} fillers</span>
+      </div>
     </div>
 
     <!-- Scores Grid -->
@@ -1144,7 +1296,7 @@ function showFeedbackResults(feedback) {
       <a href="#history" class="btn btn-primary">
         📜 View in History
       </a>
-      <button class="btn btn-outline" onclick="resetPracticeFlow()">
+      <button type="button" class="btn btn-outline" id="practiceAnotherBtn">
         🎙️ Practice Another Topic
       </button>
     </div>
@@ -1160,13 +1312,27 @@ function showFeedbackResults(feedback) {
         </p>
         <div style="display:flex; gap:12px; justify-content:center; flex-wrap:wrap;">
           <a href="#signup" class="btn btn-primary btn-lg pulse-glow">Create Free Account to Save ✨</a>
-          <button class="btn btn-outline btn-lg" onclick="resetPracticeFlow()">Try Another Topic 🎙️</button>
+          <button type="button" class="btn btn-outline btn-lg" id="guestAnotherTopicBtn">Try Another Topic 🎙️</button>
         </div>
       </div>
     ` : ''}
   `;
 
-  // Smooth scroll down to feedback
+  // Wire TTS listen buttons safely without inline onclick string escaping
+  container.querySelectorAll('.btn-listen-phrase').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const idx = parseInt(btn.getAttribute('data-speak-idx'), 10);
+      const correction = feedback.corrections?.[idx];
+      if (correction) {
+        const cleanSpeechText = String(correction.correct || '').split('/')[0].trim();
+        speakPhrase(cleanSpeechText, btn);
+      }
+    });
+  });
+
+  document.getElementById('practiceAnotherBtn')?.addEventListener('click', window.resetPracticeFlow);
+  document.getElementById('guestAnotherTopicBtn')?.addEventListener('click', window.resetPracticeFlow);
+
   container.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
@@ -1176,4 +1342,3 @@ window.resetPracticeFlow = function () {
   resetRecordingUI();
   renderPractice();
 };
-

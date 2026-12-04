@@ -19,6 +19,7 @@ function createSafeMockSupabase() {
     delete: () => queryBuilder,
     eq: () => queryBuilder,
     neq: () => queryBuilder,
+    gte: () => queryBuilder,
     order: () => queryBuilder,
     limit: () => queryBuilder,
     single: emptyRes,
@@ -35,6 +36,7 @@ function createSafeMockSupabase() {
       signInWithPassword: async () => { throw new Error('Supabase client could not connect. Please check your internet connection.'); },
       signOut: async () => ({ error: null }),
       updateUser: async () => ({ error: null }),
+      resetPasswordForEmail: async () => ({ error: null }),
     },
     from: () => queryBuilder
   };
@@ -64,9 +66,145 @@ function escapeHtml(str) {
 }
 window.escapeHtml = escapeHtml;
 
+// ─── Utility: Local Timezone Date Helpers & Streak Calculator ───
+function getLocalDateKey(dateInput = new Date()) {
+  const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  if (isNaN(d.getTime())) return '';
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+window.getLocalDateKey = getLocalDateKey;
+
+function computeStreakFromDates(dateInputs) {
+  if (!Array.isArray(dateInputs) || dateInputs.length === 0) return 0;
+
+  const uniqueDays = new Set(
+    dateInputs
+      .map(d => getLocalDateKey(d))
+      .filter(Boolean)
+  );
+
+  if (uniqueDays.size === 0) return 0;
+
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const todayKey = getLocalDateKey(today);
+
+  const yesterday = new Date(today);
+  yesterday.setDate(today.getDate() - 1);
+  const yesterdayKey = getLocalDateKey(yesterday);
+
+  // Streak is active only if user practiced today or yesterday
+  let cursor = null;
+  if (uniqueDays.has(todayKey)) {
+    cursor = new Date(today);
+  } else if (uniqueDays.has(yesterdayKey)) {
+    cursor = new Date(yesterday);
+  } else {
+    return 0;
+  }
+
+  let streak = 0;
+  while (uniqueDays.has(getLocalDateKey(cursor))) {
+    streak++;
+    cursor.setDate(cursor.getDate() - 1);
+  }
+  return streak;
+}
+window.computeStreakFromDates = computeStreakFromDates;
+
+// ─── Utility: Text-to-Speech Pronunciation Player ───
+function speakPhrase(text, btnEl) {
+  if (!text) return;
+  if (!('speechSynthesis' in window)) {
+    showToast('Voice playback is not supported in this browser.', 'warning');
+    return;
+  }
+
+  try {
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(String(text));
+    const accentPref = localStorage.getItem('speakdaily_speech_lang') || 'en-IN';
+    utterance.lang = accentPref;
+    utterance.rate = 0.92;
+    utterance.pitch = 1.0;
+
+    if (btnEl) {
+      const originalHtml = btnEl.dataset.originalHtml || btnEl.innerHTML;
+      btnEl.dataset.originalHtml = originalHtml;
+      btnEl.classList.add('speaking');
+      btnEl.innerHTML = '🔊 Playing...';
+      utterance.onend = () => {
+        btnEl.classList.remove('speaking');
+        btnEl.innerHTML = originalHtml;
+      };
+      utterance.onerror = () => {
+        btnEl.classList.remove('speaking');
+        btnEl.innerHTML = originalHtml;
+      };
+    }
+
+    window.speechSynthesis.speak(utterance);
+  } catch (err) {
+    console.warn('Speech synthesis error:', err);
+  }
+}
+window.speakPhrase = speakPhrase;
+
+// ─── Utility: Accessible Glassmorphic Confirm Modal ───
+function showConfirmDialog({ title = 'Confirm Action', message = 'Are you sure?', confirmText = 'Confirm', isDanger = false } = {}) {
+  return new Promise((resolve) => {
+    const backdrop = document.getElementById('confirmModalBackdrop');
+    const titleEl = document.getElementById('confirmModalTitle');
+    const msgEl = document.getElementById('confirmModalMessage');
+    const okBtn = document.getElementById('confirmModalOkBtn');
+    const cancelBtn = document.getElementById('confirmModalCancelBtn');
+
+    if (!backdrop || !okBtn || !cancelBtn) {
+      resolve(window.confirm(message));
+      return;
+    }
+
+    titleEl.textContent = title;
+    msgEl.textContent = message;
+    okBtn.textContent = confirmText;
+    okBtn.className = isDanger ? 'btn btn-danger btn-sm' : 'btn btn-primary btn-sm';
+
+    backdrop.classList.remove('hidden');
+    cancelBtn.focus();
+
+    const cleanup = (result) => {
+      backdrop.classList.add('hidden');
+      okBtn.removeEventListener('click', onOk);
+      cancelBtn.removeEventListener('click', onCancel);
+      backdrop.removeEventListener('click', onBackdrop);
+      document.removeEventListener('keydown', onKeyDown);
+      resolve(result);
+    };
+
+    const onOk = () => cleanup(true);
+    const onCancel = () => cleanup(false);
+    const onBackdrop = (e) => {
+      if (e.target === backdrop) cleanup(false);
+    };
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') cleanup(false);
+    };
+
+    okBtn.addEventListener('click', onOk);
+    cancelBtn.addEventListener('click', onCancel);
+    backdrop.addEventListener('click', onBackdrop);
+    document.addEventListener('keydown', onKeyDown);
+  });
+}
+window.showConfirmDialog = showConfirmDialog;
+
 // ─── Form Helpers ───
 function showFieldError(field, message) {
-  const errorEl = field.parentElement?.querySelector('.form-error');
+  const group = field.closest('.form-group');
+  const errorEl = group ? group.querySelector('.form-error') : field.parentElement?.querySelector('.form-error');
   if (errorEl) {
     errorEl.textContent = message;
     errorEl.classList.add('visible');
@@ -76,7 +214,8 @@ function showFieldError(field, message) {
 window.showFieldError = showFieldError;
 
 function clearFieldError(field) {
-  const errorEl = field.parentElement?.querySelector('.form-error');
+  const group = field.closest('.form-group');
+  const errorEl = group ? group.querySelector('.form-error') : field.parentElement?.querySelector('.form-error');
   if (errorEl) {
     errorEl.classList.remove('visible');
   }
@@ -107,19 +246,25 @@ const $main = document.getElementById('appMain');
 const $footer = document.getElementById('appFooter');
 const $mobileToggle = document.getElementById('mobileToggle');
 
-// Public pages (no auth required — allows guest practice)
-const PUBLIC_PAGES = ['landing', 'login', 'signup', 'practice'];
+// Public pages (no auth required — allows seamless guest practice & history review)
+const PUBLIC_PAGES = ['landing', 'login', 'signup', 'practice', 'history'];
 // Pages requiring auth
-const AUTH_PAGES = ['dashboard', 'history', 'profile'];
+const AUTH_PAGES = ['dashboard', 'profile'];
+const ALL_PAGES = [...PUBLIC_PAGES, ...AUTH_PAGES];
 
 // ─── Router ───
 function getHashRoute() {
-  const hash = window.location.hash.replace('#', '') || 'landing';
-  return hash;
+  const raw = window.location.hash.replace('#', '').trim() || 'landing';
+  return ALL_PAGES.includes(raw) ? raw : 'landing';
 }
 
 function navigate(page) {
-  window.location.hash = '#' + page;
+  const targetHash = '#' + page;
+  if (window.location.hash === targetHash) {
+    handleRoute();
+  } else {
+    window.location.hash = targetHash;
+  }
 }
 
 function handleRoute() {
@@ -131,7 +276,7 @@ function handleRoute() {
     return;
   }
 
-  // Already logged in → redirect away from auth pages
+  // Already logged in → redirect away from auth/landing pages to dashboard
   if (['login', 'signup', 'landing'].includes(page) && AppState.user) {
     navigate('dashboard');
     return;
@@ -141,6 +286,16 @@ function handleRoute() {
 }
 
 function showPage(page) {
+  const prevPage = AppState.currentPage;
+
+  // Clean up background timers / streams when leaving active views
+  if (prevPage === 'practice' && page !== 'practice' && typeof window.cleanupPracticeSession === 'function') {
+    window.cleanupPracticeSession();
+  }
+  if (prevPage === 'dashboard' && page !== 'dashboard' && typeof window.cleanupDashboardTimers === 'function') {
+    window.cleanupDashboardTimers();
+  }
+
   AppState.currentPage = page;
 
   // Hide all sections
@@ -151,7 +306,6 @@ function showPage(page) {
   const target = document.getElementById('page-' + page);
   if (target) {
     target.classList.add('active');
-    // Re-trigger enter animation
     const inner = target.querySelector('.page-enter');
     if (inner) {
       inner.style.animation = 'none';
@@ -186,9 +340,7 @@ function showPage(page) {
   }
 
   updateNav();
-
-  // Close mobile menu
-  $navLinks.classList.remove('open');
+  closeMobileMenu();
 
   // Scroll to top
   window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -208,7 +360,7 @@ function updateNav() {
     `;
 
     $navUser.innerHTML = `
-      <div class="nav-avatar" title="${name}">${initial}</div>
+      <a href="#profile" class="nav-avatar" title="${escapeHtml(name)}">${escapeHtml(initial)}</a>
       <button class="btn btn-ghost btn-sm" id="logoutBtn">Logout</button>
     `;
 
@@ -217,6 +369,7 @@ function updateNav() {
     $navLinks.innerHTML = `
       <a href="#landing" class="${AppState.currentPage === 'landing' ? 'active' : ''}">Home</a>
       <a href="#practice" class="${AppState.currentPage === 'practice' ? 'active' : ''}">🎙️ Practice</a>
+      <a href="#history" class="${AppState.currentPage === 'history' ? 'active' : ''}">📜 History</a>
       <a href="#login" class="mobile-only-link">Sign In</a>
       <a href="#signup" class="mobile-only-link">Create Account ✨</a>
     `;
@@ -228,23 +381,51 @@ function updateNav() {
 }
 
 // ─── Mobile Menu Toggle ───
-$mobileToggle.addEventListener('click', () => {
-  $navLinks.classList.toggle('open');
+function closeMobileMenu() {
+  $navLinks?.classList.remove('open');
+  $mobileToggle?.classList.remove('open');
+  $mobileToggle?.setAttribute('aria-expanded', 'false');
+}
+
+$mobileToggle?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  const isOpen = $navLinks.classList.toggle('open');
+  $mobileToggle.classList.toggle('open', isOpen);
+  $mobileToggle.setAttribute('aria-expanded', String(isOpen));
+});
+
+document.addEventListener('click', (e) => {
+  if ($navLinks?.classList.contains('open') && !e.target.closest('.navbar')) {
+    closeMobileMenu();
+  }
 });
 
 // ─── Toast Notification System ───
 const $toastContainer = document.getElementById('toastContainer');
 
 function showToast(message, type = 'info', duration = 4000) {
+  if (!$toastContainer) return;
   const emojis = { success: '✅', error: '❌', warning: '⚠️', info: 'ℹ️' };
 
   const toast = document.createElement('div');
   toast.className = `toast ${type} toast-enter`;
-  toast.innerHTML = `
-    <span class="toast-emoji">${emojis[type] || '💬'}</span>
-    <span>${message}</span>
-    <span class="toast-close">&times;</span>
-  `;
+
+  const emojiSpan = document.createElement('span');
+  emojiSpan.className = 'toast-emoji';
+  emojiSpan.textContent = emojis[type] || '💬';
+
+  const msgSpan = document.createElement('span');
+  msgSpan.textContent = String(message || '');
+
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'toast-close';
+  closeBtn.setAttribute('aria-label', 'Dismiss notification');
+  closeBtn.innerHTML = '&times;';
+
+  toast.appendChild(emojiSpan);
+  toast.appendChild(msgSpan);
+  toast.appendChild(closeBtn);
 
   $toastContainer.appendChild(toast);
 
@@ -254,7 +435,7 @@ function showToast(message, type = 'info', duration = 4000) {
     setTimeout(() => toast.remove(), 300);
   };
 
-  toast.querySelector('.toast-close').addEventListener('click', close);
+  closeBtn.addEventListener('click', close);
   setTimeout(close, duration);
 }
 
@@ -328,78 +509,79 @@ function skeletonLines(count = 3) {
 
 // ─── Auth State Listener ───
 try {
-    supabase.auth.onAuthStateChange(async (event, session) => {
-      AppState.session = session;
-      AppState.user = session?.user || null;
-      AppState.loading = false;
+  supabase.auth.onAuthStateChange(async (event, session) => {
+    if (AppState.isLocalMode && !session) return;
 
-      if (event === 'SIGNED_IN' && session?.user && typeof syncGuestSessions === 'function') {
-        try {
-          await syncGuestSessions(session.user);
-        } catch (syncErr) {
-          console.warn('Sync on auth state change failed:', syncErr);
-        }
+    AppState.session = session;
+    AppState.user = session?.user || null;
+    AppState.loading = false;
+
+    if (event === 'SIGNED_IN' && session?.user && typeof syncGuestSessions === 'function') {
+      try {
+        await syncGuestSessions(session.user);
+      } catch (syncErr) {
+        console.warn('Sync on auth state change failed:', syncErr);
       }
-
-      updateNav();
-      handleRoute();
-    });
-  } catch (e) {
-    console.warn('onAuthStateChange listener error:', e);
-  }
-
-  // ─── Init ───
-  async function initApp() {
-    // 1. Render immediate visual state first so user sees the page instantly (0ms delay)
-    handleRoute();
-    updateNav();
-
-    // 2. First check for saved local offline session
-    try {
-      const rawLocalSession = localStorage.getItem('speakdaily_local_session');
-      if (rawLocalSession) {
-        const localSess = JSON.parse(rawLocalSession);
-        if (localSess && localSess.user) {
-          AppState.session = localSess;
-          AppState.user = localSess.user;
-          AppState.isLocalMode = true;
-          updateNav();
-          handleRoute();
-          AppState.loading = false;
-          return;
-        }
-      }
-    } catch (localErr) {
-      console.warn('Local session parse warning:', localErr);
     }
 
-    // 3. Otherwise check Supabase session in the background
-    try {
-      const { data } = await supabase.auth.getSession();
-      if (data?.session) {
-        AppState.session = data.session;
-        AppState.user = data.session.user;
-        AppState.isLocalMode = false;
-        if (typeof syncGuestSessions === 'function') {
-          syncGuestSessions(data.session.user).catch(e => console.warn('Init sync error:', e));
-        }
+    updateNav();
+    handleRoute();
+  });
+} catch (e) {
+  console.warn('onAuthStateChange listener error:', e);
+}
+
+// ─── Init ───
+async function initApp() {
+  // 1. Render immediate visual state first so user sees the page instantly (0ms delay)
+  handleRoute();
+  updateNav();
+
+  // 2. First check for saved local offline session
+  try {
+    const rawLocalSession = localStorage.getItem('speakdaily_local_session');
+    if (rawLocalSession) {
+      const localSess = JSON.parse(rawLocalSession);
+      if (localSess && localSess.user) {
+        AppState.session = localSess;
+        AppState.user = localSess.user;
+        AppState.isLocalMode = true;
         updateNav();
         handleRoute();
+        AppState.loading = false;
+        return;
       }
-    } catch (err) {
-      console.warn('getSession check error:', err);
-    } finally {
-      AppState.loading = false;
     }
+  } catch (localErr) {
+    console.warn('Local session parse warning:', localErr);
   }
 
-  // Listen for hash changes
-  window.addEventListener('hashchange', handleRoute);
-
-  // Start when DOM is ready
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', initApp);
-  } else {
-    initApp();
+  // 3. Otherwise check Supabase session in the background
+  try {
+    const { data } = await supabase.auth.getSession();
+    if (data?.session) {
+      AppState.session = data.session;
+      AppState.user = data.session.user;
+      AppState.isLocalMode = false;
+      if (typeof syncGuestSessions === 'function') {
+        syncGuestSessions(data.session.user).catch(e => console.warn('Init sync error:', e));
+      }
+      updateNav();
+      handleRoute();
+    }
+  } catch (err) {
+    console.warn('getSession check error:', err);
+  } finally {
+    AppState.loading = false;
   }
+}
 
+// Listen for hash changes
+window.addEventListener('hashchange', handleRoute);
+
+// Start when DOM is ready
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', initApp);
+} else {
+  initApp();
+}
